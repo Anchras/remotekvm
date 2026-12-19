@@ -12,12 +12,11 @@ pub const DEFAULT_STRIPE_API_BASE: &str = "https://api.stripe.com";
 pub struct Config {
     pub port: u16,
     pub database_url: String,
+    pub anchras: Option<AnchrasConfig>,
     pub workos_api_key: String,
     pub workos_client_id: String,
     pub workos_api_base: String,
-    /// Public base URL of this server, used to build the WorkOS redirect URI
-    /// (`{public_base_url}/auth/workos/callback`). Defaults to
-    /// `http://localhost:{port}`.
+    /// Public base URL for the configured identity provider callback.
     pub public_base_url: String,
     pub jwt_secret: String,
     pub jwt_expiry_hours: i64,
@@ -34,6 +33,13 @@ pub struct Config {
     pub stripe_api_base: String,
 }
 
+#[derive(Clone)]
+pub struct AnchrasConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         let port = std::env::var("PORT")
@@ -43,17 +49,30 @@ impl Config {
         let database_url = std::env::var("DATABASE_URL")
             .unwrap_or_else(|_| "postgres://postgres:postgres@localhost/remotekvm".to_string());
 
-        let workos_api_key = std::env::var("WORKOS_API_KEY")
-            .map_err(|_| anyhow::anyhow!("WORKOS_API_KEY must be set"))?;
-        if workos_api_key.is_empty() {
-            anyhow::bail!("WORKOS_API_KEY must not be empty");
-        }
-
-        let workos_client_id = std::env::var("WORKOS_CLIENT_ID")
-            .map_err(|_| anyhow::anyhow!("WORKOS_CLIENT_ID must be set"))?;
-        if workos_client_id.is_empty() {
-            anyhow::bail!("WORKOS_CLIENT_ID must not be empty");
-        }
+        let provider = std::env::var("AUTH_PROVIDER").unwrap_or_else(|_| {
+            if std::env::var_os("WORKOS_CLIENT_ID").is_some()
+                && std::env::var_os("ANCHRAS_CLIENT_ID").is_none()
+            {
+                "workos".into()
+            } else {
+                "anchras".into()
+            }
+        });
+        let anchras = match provider.as_str() {
+            "anchras" => Some(AnchrasConfig {
+                issuer: std::env::var("ANCHRAS_ISSUER")
+                    .unwrap_or_else(|_| "https://platform.anchras.com/account".into()),
+                client_id: required("ANCHRAS_CLIENT_ID")?,
+                client_secret: required("ANCHRAS_CLIENT_SECRET")?,
+            }),
+            "workos" => None,
+            _ => anyhow::bail!("AUTH_PROVIDER must be anchras or workos"),
+        };
+        let (workos_api_key, workos_client_id) = if anchras.is_none() {
+            (required("WORKOS_API_KEY")?, required("WORKOS_CLIENT_ID")?)
+        } else {
+            (String::new(), String::new())
+        };
 
         let jwt_secret =
             std::env::var("JWT_SECRET").map_err(|_| anyhow::anyhow!("JWT_SECRET must be set"))?;
@@ -99,6 +118,7 @@ impl Config {
         Ok(Config {
             port,
             database_url,
+            anchras,
             workos_api_key,
             workos_client_id,
             workos_api_base,
@@ -114,4 +134,11 @@ impl Config {
             stripe_api_base,
         })
     }
+}
+
+fn required(name: &str) -> Result<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{name} must be set"))
 }

@@ -80,6 +80,7 @@ fn build_state(pool: PgPool, workos_api_base: String) -> Arc<AppState> {
     let config = Config {
         port: 0,
         database_url: String::new(),
+        anchras: None,
         workos_api_key: "sk_test_dummy".to_string(),
         workos_client_id: "client_test_dummy".to_string(),
         workos_api_base,
@@ -101,7 +102,7 @@ fn build_state(pool: PgPool, workos_api_base: String) -> Arc<AppState> {
     );
     Arc::new(AppState {
         db: Database::from_pool(pool),
-        workos,
+        provider: remotekvm_server::state::AuthProvider::WorkOs(workos),
         config,
         signaling: SignalingState::new(),
         auth_rate_limiter: RateLimiter::auth_defaults(),
@@ -1491,7 +1492,7 @@ fn build_state_with_stripe(pool: PgPool, stripe_base: String) -> Arc<AppState> {
     config.public_base_url = "http://localhost:18080".to_string();
     Arc::new(AppState {
         db: state.db.clone(),
-        workos: state.workos.clone(),
+        provider: state.provider.clone(),
         config,
         signaling: SignalingState::new(),
         auth_rate_limiter: RateLimiter::auth_defaults(),

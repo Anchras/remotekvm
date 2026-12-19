@@ -68,8 +68,10 @@ pub async fn workos_callback(
         .ok_or_else(|| ApiError::BadRequest("Missing authorization code".to_string()))?;
 
     // Exchange code with WorkOS
-    let profile = state
-        .workos
+    let crate::state::AuthProvider::WorkOs(workos) = &state.provider else {
+        return Err(ApiError::Unauthorized);
+    };
+    let profile = workos
         .authenticate_with_code(&code)
         .await
         .map_err(|e| ApiError::Internal(format!("WorkOS authentication failed: {}", e)))?;
@@ -332,7 +334,7 @@ async fn upsert_membership(
     Ok(())
 }
 
-async fn accept_pending_invites(
+pub(super) async fn accept_pending_invites(
     db: &Database,
     user_id: &uuid::Uuid,
     email: &str,

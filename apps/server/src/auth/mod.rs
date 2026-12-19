@@ -2,6 +2,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod anchras;
 pub mod middleware;
 pub mod routes;
 pub mod workos;
@@ -24,8 +25,28 @@ pub fn create_token(
     secret: &str,
     expiry_hours: i64,
 ) -> Result<String> {
+    create_session(
+        user_id,
+        workos_user_id,
+        email,
+        secret,
+        u64::try_from(expiry_hours)?
+            .checked_mul(3600)
+            .ok_or_else(|| anyhow::anyhow!("invalid session lifetime"))?,
+    )
+}
+
+fn create_session(
+    user_id: &str,
+    workos_user_id: &str,
+    email: &str,
+    secret: &str,
+    seconds: u64,
+) -> Result<String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as usize;
-    let exp = now + (expiry_hours as usize) * 3600;
+    let exp = now
+        .checked_add(usize::try_from(seconds)?)
+        .ok_or_else(|| anyhow::anyhow!("invalid session lifetime"))?;
 
     let claims = Claims {
         sub: user_id.to_string(),
@@ -46,7 +67,10 @@ pub fn create_token(
 
 /// Validate a JWT token and return the claims.
 pub fn validate_token(token: &str, secret: &str) -> Result<Claims> {
-    let validation = jsonwebtoken::Validation::default();
+    let validation = jsonwebtoken::Validation {
+        leeway: 0,
+        ..Default::default()
+    };
     let token_data = jsonwebtoken::decode::<Claims>(
         token,
         &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())?,

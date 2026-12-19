@@ -34,13 +34,19 @@ use state::AppState;
 pub fn create_app(state: Arc<AppState>) -> Router {
     use tower_http::trace::TraceLayer;
 
-    let auth_routes = Router::new()
-        .route("/auth/login", get(auth::routes::login_init))
-        .route("/auth/workos/callback", get(auth::routes::workos_callback))
-        .route_layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            auth_rate_limit,
-        ));
+    let auth_routes = if matches!(state.provider, state::AuthProvider::Anchras(_)) {
+        Router::new()
+            .route("/auth/login", get(auth::anchras::start))
+            .route("/auth/anchras/callback", get(auth::anchras::callback))
+    } else {
+        Router::new()
+            .route("/auth/login", get(auth::routes::login_init))
+            .route("/auth/workos/callback", get(auth::routes::workos_callback))
+    }
+    .route_layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        auth_rate_limit,
+    ));
 
     // Public routes (no auth required)
     let public_routes = Router::new()
@@ -106,7 +112,10 @@ pub fn create_app(state: Arc<AppState>) -> Router {
     public_routes
         .merge(api_routes)
         .merge(ws_routes)
-        .layer(TraceLayer::new_for_http())
+        // OAuth codes and WebSocket credentials must stay out of request logs.
+        .layer(TraceLayer::new_for_http().make_span_with(|req: &Request<axum::body::Body>| {
+            tracing::debug_span!("request", method = %req.method(), path = %req.uri().path())
+        }))
         .with_state(state)
 }
 

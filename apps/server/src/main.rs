@@ -7,7 +7,7 @@ use remotekvm_server::auth::workos::WorkOsClient;
 use remotekvm_server::config::Config;
 use remotekvm_server::create_app;
 use remotekvm_server::db::Database;
-use remotekvm_server::state::AppState;
+use remotekvm_server::state::{AppState, AuthProvider};
 use remotekvm_server::util::RateLimiter;
 use remotekvm_server::websocket::SignalingState;
 
@@ -31,18 +31,29 @@ async fn main() -> Result<()> {
     db.run_migrations().await?;
     info!("database migrations applied");
 
-    let workos = WorkOsClient::new(
-        config.workos_api_key.clone(),
-        config.workos_client_id.clone(),
-        config.workos_api_base.clone(),
-    );
-    info!("workos client initialized");
+    let provider = if let Some(settings) = &config.anchras {
+        AuthProvider::Anchras(Arc::new(
+            remotekvm_server::auth::anchras::Anchras::discover(
+                &settings.issuer,
+                settings.client_id.clone(),
+                settings.client_secret.clone(),
+                &config.public_base_url,
+            )
+            .await?,
+        ))
+    } else {
+        AuthProvider::WorkOs(WorkOsClient::new(
+            config.workos_api_key.clone(),
+            config.workos_client_id.clone(),
+            config.workos_api_base.clone(),
+        ))
+    };
 
     let signaling = SignalingState::from_config(&config).await?;
 
     let state = Arc::new(AppState {
         db,
-        workos,
+        provider,
         config,
         signaling,
         auth_rate_limiter: RateLimiter::auth_defaults(),
