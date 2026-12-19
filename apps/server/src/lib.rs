@@ -50,6 +50,8 @@ pub fn create_app(state: Arc<AppState>) -> Router {
 
     // Public routes (no auth required)
     let public_routes = Router::new()
+        // Anchras checks the deployment origin, while readiness probes use /health.
+        .route("/", get(routes::health_handler))
         .route("/health", get(routes::health_handler))
         // Stripe verifies authenticity via the signature header, so this is public.
         .route("/webhooks/stripe", post(routes::billing::stripe_webhook))
