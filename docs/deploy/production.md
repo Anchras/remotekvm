@@ -26,10 +26,29 @@ anchras deploy get cb63b59c-b350-44b7-a97f-c4d0ef9ecbfe -o json
 anchras container get --id bd2579b4-b5aa-4673-a59d-f6dd23aea602 -o json
 ```
 
-Check the HTTP readiness probe at `/health` on port 8080 and the database TCP
-probe at 5432. The deployment checker on the hosting node may report no
-accepted route to its own tailnet service. Check the service's `/health`
-from a second tailnet device and the public URL separately.
+The container readiness check requests `/health` on port 8080. The deployment
+check requests the private HTTPS origin at `/`. Both paths query PostgreSQL
+and return HTTP 503 when the database is unavailable. PostgreSQL also has
+its own TCP check on port 5432.
+
+```sh
+deployment=cb63b59c-b350-44b7-a97f-c4d0ef9ecbfe
+anchras deploy check "$deployment" -o json
+```
+
+Look for `reachable: true`, status 200 and a healthy database in the body.
+If the checker reports no accepted tailnet route with status 0, compare
+`probe_instance_id` with the hosting instance. Anchras 1.0.1 runs the
+check on that host, which may have no route to its own Service. Verify
+the recorded endpoint from a second device on the tailnet and check the
+public URL separately.
+
+```sh
+origin=$(anchras deploy get "$deployment" -o json |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["deployment"]["endpoint_url"])')
+curl -fsS "$origin/"
+curl -fsS https://remotekvm.anchras.com/health
+```
 
 ## Secrets and account registration
 
