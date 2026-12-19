@@ -196,7 +196,7 @@ fn encode_state(redirect_uri: &str, secret: &str) -> anyhow::Result<String> {
     Ok(jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &claims,
-        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes())?,
     )?)
 }
 
@@ -204,7 +204,7 @@ fn encode_state(redirect_uri: &str, secret: &str) -> anyhow::Result<String> {
 fn decode_state(state: &str, secret: &str) -> anyhow::Result<String> {
     let data = jsonwebtoken::decode::<StateClaims>(
         state,
-        &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()),
+        &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())?,
         &jsonwebtoken::Validation::default(),
     )?;
     Ok(data.claims.redirect_uri)

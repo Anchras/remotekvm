@@ -31,11 +31,11 @@ bytes = "1"
 # Server-specific shared deps
 axum = "0.7"
 tower-http = { version = "0.5", features = ["cors", "trace"] }
-sqlx = { version = "0.8.6", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "migrate", "macros"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid", "chrono", "migrate", "macros"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.12", features = ["json"] }
-jsonwebtoken = "9"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 sha2 = "0.10"
 
 # Workspace-internal crates

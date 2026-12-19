@@ -2,6 +2,7 @@
 name = "remotekvm-server"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.94"
 license.workspace = true
 
 [lib]

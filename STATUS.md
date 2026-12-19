@@ -9,8 +9,8 @@ still need live verification.
 
 ## Reproduce the local session
 
-On a Mac with a display, Screen Recording permission, stable Rust, Python 3,
-Docker and libopus (Homebrew package `opus`), run from the repository root
+On a Mac with a display, Screen Recording permission, stable Rust 1.94 or newer,
+Python 3, Docker and libopus (Homebrew package `opus`), run from the repository root
 
 ```sh
 python3 scripts/smoke.py
