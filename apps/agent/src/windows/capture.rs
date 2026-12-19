@@ -111,7 +111,16 @@ fn capture_loop(
 
     while !stop.load(Ordering::Acquire) {
         match session.capture_frame() {
-            Ok(Some(frame)) => {
+            Ok(Some(mut frame)) => {
+                let target = (config.width, config.height);
+                if (frame.width, frame.height) != target {
+                    frame.data = crate::codec::resize_bgra(
+                        &frame.data,
+                        (frame.width, frame.height),
+                        target,
+                    )?;
+                    (frame.width, frame.height) = target;
+                }
                 if sender.blocking_send(frame).is_err() {
                     break;
                 }
@@ -190,7 +199,7 @@ impl DxgiSession {
                 requested_height = config.height,
                 output_width,
                 output_height,
-                "DXGI capture will use native output size"
+                "resizing native DXGI output to encoder dimensions"
             );
         }
 

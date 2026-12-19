@@ -1,5 +1,7 @@
 # RemoteKVM Roadmap
 
+This document records the original plan. See [implementation status](STATUS.md) for current verification and remaining work.
+
 ## Mission
 Build a centrally-hosted, multi-tenant SaaS for remote workstation access — a Parsec alternative optimized for productivity, not gaming.
 

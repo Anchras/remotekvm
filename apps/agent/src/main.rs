@@ -17,10 +17,13 @@ use std::sync::Arc;
 
 use remotekvm_protocol::ChannelMessage;
 use remotekvm_transport::PeerSession;
+#[cfg(any(target_os = "windows", all(target_os = "macos", feature = "macos_v0")))]
+use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(any(windows, test))]
 mod codec;
 
 #[cfg(all(target_os = "macos", feature = "macos_v0"))]
@@ -61,6 +64,13 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Media Foundation can run on any Tokio worker. Hold an implicit MTA
+    // for the process without changing the GUI thread's apartment model.
+    #[cfg(windows)]
+    let _mta = unsafe {
+        ::windows::core::Owned::new(::windows::Win32::System::Com::CoIncrementMTAUsage()?)
+    };
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -132,6 +142,7 @@ async fn run_standalone(args: Args) -> Result<()> {
         });
     }
 
+    server.close().await;
     Ok(())
 }
 
@@ -144,6 +155,11 @@ async fn run_session(
 ) -> Result<()> {
     tracing::info!(session_id = %request.session_id, "starting session");
 
+    #[cfg(not(any(target_os = "windows", all(target_os = "macos", feature = "macos_v0"))))]
+    if args.require_video {
+        anyhow::bail!("video pipeline is not available in this build");
+    }
+
     let session = PeerSession::answerer().await?;
     let control_state = signaling::AgentControlState::new(args.bitrate_kbps);
     let host_video = signaling::HostVideoConfig {
@@ -152,10 +168,12 @@ async fn run_session(
         refresh_hz: args.fps,
         bitrate_kbps: args.bitrate_kbps,
     };
-    let video_pipeline = start_platform_video(&session, &args).await?;
-    #[cfg(not(any(target_os = "windows", all(target_os = "macos", feature = "macos_v0"))))]
-    let _ = &video_pipeline;
-    let audio_pipeline = start_platform_audio(&session, &args).await?;
+    // Advertise tracks before answering but wait for DTLS/SCTP before
+    // capturing. Otherwise WebRTC silently drops the initial SPS/PPS and IDR.
+    #[cfg(any(target_os = "windows", all(target_os = "macos", feature = "macos_v0")))]
+    let video_track = add_video_track(&session).await?;
+    #[cfg(target_os = "windows")]
+    let audio_track = session.add_opus_track().await?;
     session.accept_offer(&request.offer).await?;
 
     // Non-trickle: the answer embeds our ICE candidates, matching the offer the
@@ -163,14 +181,44 @@ async fn run_session(
     let answer = session.wait_ice_gathering().await?;
     server.send_answer(&request.session_id, &answer)?;
 
-    let injector = input::InputInjector::new();
+    if let Err(error) = session
+        .wait_channel_open(std::time::Duration::from_secs(20))
+        .await
+    {
+        session.close().await?;
+        return Err(error);
+    }
 
+    #[cfg(any(target_os = "windows", all(target_os = "macos", feature = "macos_v0")))]
+    let video_pipeline = match start_platform_video(video_track, &args).await {
+        Ok(pipeline) => pipeline,
+        Err(error) => {
+            session.close().await?;
+            return Err(error);
+        }
+    };
+    #[cfg(target_os = "windows")]
+    let audio_pipeline = start_platform_audio(audio_track).await?;
+
+    let mut injector = input::InputInjector::new(args.width, args.height);
+
+    let mut result = Ok(());
     while let Some(msg) = session.recv().await {
         match msg {
-            ChannelMessage::Input(event) => injector.inject(&event),
+            ChannelMessage::Input(event) => injector.inject(event),
             ChannelMessage::Control(ctrl) => {
-                signaling::handle_agent_control(&session, &control_state, &host_video, ctrl)
-                    .await?;
+                result =
+                    signaling::handle_agent_control(&session, &control_state, &host_video, ctrl)
+                        .await;
+                if result.is_err() {
+                    break;
+                }
+                #[cfg(all(target_os = "macos", feature = "macos_v0"))]
+                if let Some(pipeline) = &video_pipeline {
+                    if control_state.take_keyframe_request() {
+                        pipeline.request_keyframe();
+                    }
+                }
                 #[cfg(target_os = "windows")]
                 if let Some(video_pipeline) = &video_pipeline {
                     if let Err(error) = video_pipeline.apply_control_state(&control_state) {
@@ -197,17 +245,49 @@ async fn run_session(
     if let Some(audio_pipeline) = audio_pipeline {
         audio_pipeline.stop().await;
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = audio_pipeline;
 
     session.close().await?;
     tracing::info!(session_id = %request.session_id, "session ended");
-    Ok(())
+    result
+}
+
+#[cfg(any(target_os = "windows", all(target_os = "macos", feature = "macos_v0")))]
+async fn add_video_track(session: &PeerSession) -> Result<Arc<TrackLocalStaticSample>> {
+    use anyhow::Context;
+    use webrtc::api::media_engine::MIME_TYPE_H264;
+    use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+    use webrtc::rtp_transceiver::{RTCPFeedback, TYPE_RTCP_FB_NACK};
+
+    use webrtc::track::track_local::TrackLocal;
+    let track = Arc::new(TrackLocalStaticSample::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                .to_owned(),
+            rtcp_feedback: vec![RTCPFeedback {
+                typ: TYPE_RTCP_FB_NACK.to_owned(),
+                parameter: "pli".to_owned(),
+            }],
+        },
+        "video".to_owned(),
+        "remotekvm".to_owned(),
+    ));
+
+    let sender = session
+        .peer_connection()
+        .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
+        .await
+        .context("add WebRTC H.264 video track")?;
+
+    tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
+    Ok(track)
 }
 
 #[cfg(all(target_os = "macos", feature = "macos_v0"))]
 async fn start_platform_video(
-    session: &PeerSession,
+    track: Arc<TrackLocalStaticSample>,
     args: &Args,
 ) -> Result<Option<macos::VideoPipeline>> {
     let config = macos::VideoConfig {
@@ -217,7 +297,7 @@ async fn start_platform_video(
         bitrate_kbps: args.bitrate_kbps,
     };
 
-    match macos::VideoPipeline::start(session.peer_connection().clone(), config).await {
+    match macos::VideoPipeline::start(track, config).await {
         Ok(pipeline) => Ok(Some(pipeline)),
         Err(e) if args.require_video => Err(e),
         Err(e) => {
@@ -232,7 +312,7 @@ async fn start_platform_video(
 
 #[cfg(target_os = "windows")]
 async fn start_platform_video(
-    session: &PeerSession,
+    track: Arc<TrackLocalStaticSample>,
     args: &Args,
 ) -> Result<Option<windows::VideoPipeline>> {
     let config = windows::VideoConfig {
@@ -242,7 +322,7 @@ async fn start_platform_video(
         bitrate_kbps: args.bitrate_kbps,
     };
 
-    match windows::VideoPipeline::start(session.peer_connection().clone(), config).await {
+    match windows::VideoPipeline::start(track, config).await {
         Ok(pipeline) => Ok(pipeline),
         Err(e) if args.require_video => Err(e),
         Err(error) => {
@@ -252,29 +332,15 @@ async fn start_platform_video(
     }
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "macos", feature = "macos_v0"))))]
-async fn start_platform_video(_session: &PeerSession, args: &Args) -> Result<Option<()>> {
-    if args.require_video {
-        anyhow::bail!("video pipeline is not available in this build");
-    }
-    Ok(None)
-}
-
 #[cfg(target_os = "windows")]
 async fn start_platform_audio(
-    session: &PeerSession,
-    _args: &Args,
+    track: Arc<TrackLocalStaticSample>,
 ) -> Result<Option<windows::audio::AudioPipeline>> {
-    match windows::audio::AudioPipeline::start(session.peer_connection().clone(), 64).await {
+    match windows::audio::AudioPipeline::start(track, 64).await {
         Ok(pipeline) => Ok(pipeline),
         Err(error) => {
             tracing::warn!(%error, "Windows audio pipeline unavailable; continuing without audio");
             Ok(None)
         }
     }
-}
-
-#[cfg(not(target_os = "windows"))]
-async fn start_platform_audio(_session: &PeerSession, _args: &Args) -> Result<Option<()>> {
-    Ok(None)
 }

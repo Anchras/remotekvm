@@ -50,7 +50,8 @@ async fn main() -> Result<()> {
 
     let app = create_app(Arc::clone(&state));
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], state.config.port));
+    let bind_ip = std::env::var("BIND_IP").unwrap_or_else(|_| "0.0.0.0".into());
+    let addr = SocketAddr::new(bind_ip.parse()?, state.config.port);
     info!("listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;

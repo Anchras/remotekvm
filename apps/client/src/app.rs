@@ -33,6 +33,7 @@ pub struct App {
     /// The connected WebRTC session, once established. Input is forwarded here.
     active_session: Option<Arc<ClientSession>>,
     video_texture: VideoTexture,
+    remote_buttons: Vec<MouseButton>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -108,6 +109,7 @@ impl App {
             connect_rx: None,
             active_session: None,
             video_texture: VideoTexture::default(),
+            remote_buttons: Vec::new(),
         };
 
         // Auto-resume if a session token is already stored in the OS keychain.
@@ -363,9 +365,10 @@ impl App {
     }
 
     fn connected_ui(&mut self, ctx: &Context) {
-        // Forward this frame's mouse/keyboard input to the host over the
-        // control channel.
-        self.forward_input(ctx);
+        if self.active_session.as_ref().is_some_and(|s| s.is_closed()) {
+            self.disconnect();
+            return;
+        }
         let latest_frame = self
             .active_session
             .as_ref()
@@ -384,11 +387,16 @@ impl App {
                 ui.separator();
 
                 if let Some(frame) = latest_frame.as_ref() {
-                    if let Err(error) = self.video_texture.show_frame(ui, frame) {
-                        tracing::warn!(%error, "failed to upload decoded video frame");
-                        ui.centered_and_justified(|ui| {
-                            ui.label("Decoded video frame could not be displayed.");
-                        });
+                    match self.video_texture.show_frame(ui, frame) {
+                        Ok(response) => {
+                            self.forward_input(ctx, response.rect, frame.width, frame.height)
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "failed to upload decoded video frame");
+                            ui.centered_and_justified(|ui| {
+                                ui.label("Decoded video frame could not be displayed.");
+                            });
+                        }
                     }
                 } else {
                     ui.centered_and_justified(|ui| {
@@ -514,6 +522,8 @@ impl App {
 
     fn teardown_session(&mut self) {
         self.connect_rx = None;
+        self.remote_buttons.clear();
+        self.video_texture = VideoTexture::default();
         if let Some(session) = self.active_session.take() {
             self.rt.spawn(async move {
                 let _ = session.close().await;
@@ -522,15 +532,63 @@ impl App {
     }
 
     /// Forward the frame's input events to the host over the control channel.
-    fn forward_input(&self, ctx: &Context) {
+    fn forward_input(&mut self, ctx: &Context, rect: egui::Rect, width: u32, height: u32) {
         let Some(session) = &self.active_session else {
             return;
         };
         let events = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(egui_event_to_input)
-                .collect::<Vec<_>>()
+            let mut out = Vec::new();
+            for event in &i.events {
+                match event {
+                    egui::Event::PointerMoved(pos) => {
+                        if let Some(event) = video_pointer(rect, width, height, *pos) {
+                            out.push(event);
+                        }
+                    }
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        ..
+                    } => {
+                        let button = map_pointer_button(*button);
+                        if *pressed {
+                            let Some(point) = video_pointer(rect, width, height, *pos) else {
+                                continue;
+                            };
+                            out.push(point);
+                            self.remote_buttons.push(button);
+                        } else if self.remote_buttons.contains(&button) {
+                            self.remote_buttons.retain(|b| *b != button);
+                        } else {
+                            continue;
+                        }
+                        out.push(InputEvent::MouseButton {
+                            button,
+                            pressed: *pressed,
+                        });
+                    }
+                    egui::Event::MouseWheel { delta, .. }
+                        if i.pointer.hover_pos().is_some_and(|p| rect.contains(p)) =>
+                    {
+                        out.push(InputEvent::MouseScroll {
+                            dx: delta.x,
+                            dy: delta.y,
+                        });
+                    }
+                    egui::Event::Key { key, pressed, .. } => {
+                        if let Some(hid_usage) = egui_key_to_hid(*key) {
+                            out.push(if *pressed {
+                                InputEvent::KeyDown { hid_usage }
+                            } else {
+                                InputEvent::KeyUp { hid_usage }
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
         });
         if events.is_empty() {
             return;
@@ -559,34 +617,31 @@ async fn connect_and_establish(
     Ok((resp.session_id, session))
 }
 
-/// Translate an egui input event into a protocol [`InputEvent`], if it maps.
-///
-/// Pointer coordinates are in the client's logical points; mapping them to the
-/// host's resolution is part of the video-pipeline milestone (we don't yet know
-/// the remote display size on the client).
-fn egui_event_to_input(event: &egui::Event) -> Option<InputEvent> {
-    match event {
-        egui::Event::PointerMoved(p) => Some(InputEvent::MouseMove { x: p.x, y: p.y }),
-        egui::Event::PointerButton {
-            button, pressed, ..
-        } => Some(InputEvent::MouseButton {
-            button: map_pointer_button(*button),
-            pressed: *pressed,
-        }),
-        egui::Event::MouseWheel { delta, .. } => Some(InputEvent::MouseScroll {
-            dx: delta.x,
-            dy: delta.y,
-        }),
-        egui::Event::Key { key, pressed, .. } => {
-            let hid_usage = egui_key_to_hid(*key)?;
-            Some(if *pressed {
-                InputEvent::KeyDown { hid_usage }
-            } else {
-                InputEvent::KeyUp { hid_usage }
-            })
-        }
-        _ => None,
+/// Map just the displayed image to encoded pixels. The agent maps these
+/// pixels to its desktop coordinates, including Retina display scaling.
+fn video_pointer(rect: egui::Rect, width: u32, height: u32, pos: egui::Pos2) -> Option<InputEvent> {
+    if !rect.is_positive() || !rect.contains(pos) || width == 0 || height == 0 {
+        return None;
     }
+    let relative = (pos - rect.min) / rect.size();
+    Some(InputEvent::MouseMove {
+        x: (relative.x * width as f32).min((width - 1) as f32),
+        y: (relative.y * height as f32).min((height - 1) as f32),
+    })
+}
+
+#[test]
+fn pointer_uses_fitted_video_rect_and_ignores_toolbar() {
+    let rect = egui::Rect::from_min_size(egui::pos2(10., 50.), egui::vec2(640., 360.));
+    assert!(video_pointer(rect, 1920, 1080, egui::pos2(50., 30.)).is_none());
+    assert!(matches!(
+        video_pointer(rect, 1920, 1080, rect.center()),
+        Some(InputEvent::MouseMove { x: 960., y: 540. })
+    ));
+    assert!(matches!(
+        video_pointer(rect, 1920, 1080, rect.max),
+        Some(InputEvent::MouseMove { x: 1919., y: 1079. })
+    ));
 }
 
 fn map_pointer_button(button: egui::PointerButton) -> MouseButton {

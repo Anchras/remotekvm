@@ -5,40 +5,56 @@
 //! permission at runtime (macOS: Accessibility).
 
 use remotekvm_protocol::InputEvent;
-use std::sync::Mutex;
 
 pub struct InputInjector {
     /// Last known absolute cursor position; CoreGraphics button/scroll events
     /// carry a location, so we track moves to place subsequent clicks.
-    last_pos: Mutex<(f64, f64)>,
-}
-
-impl Default for InputInjector {
-    fn default() -> Self {
-        Self::new()
-    }
+    last_pos: (f64, f64),
+    scale: (f32, f32),
 }
 
 impl InputInjector {
-    pub fn new() -> Self {
+    pub fn new(width: u32, height: u32) -> Self {
+        #[cfg(target_os = "macos")]
+        let (w, h) = {
+            let size = core_graphics::display::CGDisplay::main().bounds().size;
+            (size.width as f32, size.height as f32)
+        };
+        #[cfg(target_os = "windows")]
+        let (w, h) = {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+            };
+            unsafe {
+                (
+                    GetSystemMetrics(SM_CXSCREEN) as f32,
+                    GetSystemMetrics(SM_CYSCREEN) as f32,
+                )
+            }
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let (w, h) = (width as f32, height as f32);
         Self {
-            last_pos: Mutex::new((0.0, 0.0)),
+            last_pos: (0.0, 0.0),
+            scale: (w / width.max(1) as f32, h / height.max(1) as f32),
         }
     }
 
     /// Inject one input event. Must be called between `.await` points (the
     /// CoreGraphics handles are created and dropped within the call and are not
     /// held across awaits, so `InputInjector` stays `Send`).
-    pub fn inject(&self, event: &InputEvent) {
-        if let InputEvent::MouseMove { x, y } = event {
-            *self.last_pos.lock().unwrap() = (*x as f64, *y as f64);
+    pub fn inject(&mut self, mut event: InputEvent) {
+        if let InputEvent::MouseMove { x, y } = &mut event {
+            *x *= self.scale.0;
+            *y *= self.scale.1;
+            self.last_pos = (*x as f64, *y as f64);
         }
 
         #[cfg(target_os = "macos")]
-        macos::inject(self.last_pos.lock().unwrap().to_owned(), event);
+        macos::inject(self.last_pos, &event);
 
         #[cfg(target_os = "windows")]
-        crate::windows::input::inject(self.last_pos.lock().unwrap().to_owned(), event);
+        crate::windows::input::inject(self.last_pos, &event);
 
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         tracing::debug!(?event, "input injection not implemented on this platform");

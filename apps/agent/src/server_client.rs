@@ -56,6 +56,10 @@ impl ServerClient {
         // Writer task: drain the outbound queue onto the socket.
         let writer = tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
+                if matches!(msg, Message::Close(_)) {
+                    let _ = write.close().await;
+                    break;
+                }
                 if let Err(e) = write.send(msg).await {
                     tracing::warn!(error = %e, "failed to send on agent websocket");
                     break;
@@ -99,6 +103,14 @@ impl ServerClient {
             },
             req_rx,
         ))
+    }
+
+    /// Give the writer a chance to send the close frame before task teardown.
+    pub async fn close(&self) {
+        if self.outbound.send(Message::Close(None)).is_ok() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.outbound.closed())
+                .await;
+        }
     }
 
     /// Send an SDP answer back to the client via the server.

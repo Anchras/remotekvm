@@ -3,7 +3,7 @@
 // Properties set:
 //   - RealTime = true
 //   - AllowFrameReordering = false   (no B-frames => 1-frame encoder delay)
-//   - MaxKeyFrameInterval = very large; we drive keyframes explicitly via control msgs
+//   - Periodic keyframes for recovery, plus explicit control-channel requests
 //   - AverageBitRate = configurable
 //   - ProfileLevel = H264_ConstrainedBaseline_AutoLevel for browser-compatible WebRTC
 //
@@ -22,8 +22,8 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_MaxKeyFrameInterval,
     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
-    kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel, VTCompressionSession, VTEncodeInfoFlags,
-    VTSessionSetProperty,
+    kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
+    VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
 };
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -55,6 +55,7 @@ pub struct Encoder {
     session: Retained<VTCompressionSession>,
     // Kept alive for the lifetime of the session; reclaimed on drop after invalidate().
     callback_state: *mut CallbackState,
+    force_keyframe: AtomicBool,
 }
 
 // `*mut CallbackState` is only ever touched from the C callback (which is single-threaded
@@ -93,29 +94,38 @@ impl Encoder {
         let session = unsafe { Retained::from_raw(session_out) }
             .ok_or_else(|| anyhow!("VTCompressionSession::create returned null"))?;
 
-        configure_session(&session, &config)?;
+        // Own the callback even if configuring the session fails.
+        let encoder = Self {
+            session,
+            callback_state: state,
+            force_keyframe: AtomicBool::new(false),
+        };
+        configure_session(&encoder.session, &config)?;
 
-        let status = unsafe { session.prepare_to_encode_frames() };
+        let status = unsafe { encoder.session.prepare_to_encode_frames() };
         if status != 0 {
             return Err(anyhow!(
                 "VTCompressionSessionPrepareToEncodeFrames failed: {status}"
             ));
         }
 
-        Ok(Self {
-            session,
-            callback_state: state,
-        })
+        Ok(encoder)
     }
 
     pub fn encode(&self, image: &CVImageBuffer, pts: CMTime) -> Result<()> {
+        let options = self.force_keyframe.swap(false, Ordering::AcqRel).then(|| {
+            CFDictionary::from_slices(
+                &[unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame }],
+                &[CFBoolean::new(true)],
+            )
+        });
         let mut info = VTEncodeInfoFlags(0);
         let status = unsafe {
             self.session.encode_frame(
                 image,
                 pts,
                 invalid_time(),
-                None,
+                options.as_ref().map(|dict| dict.as_opaque()),
                 std::ptr::null_mut(),
                 &mut info,
             )
@@ -126,10 +136,8 @@ impl Encoder {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn request_keyframe(&self) {
-        // No-op in v0; we'll wire ControlMessage::RequestKeyframe in later by setting
-        // kVTEncodeFrameOptionKey_ForceKeyFrame per-frame.
+        self.force_keyframe.store(true, Ordering::Release);
     }
 }
 
@@ -157,7 +165,7 @@ fn configure_session(session: &VTCompressionSession, cfg: &EncoderConfig) -> Res
     set_i32(
         session,
         unsafe { kVTCompressionPropertyKey_MaxKeyFrameInterval },
-        i32::MAX,
+        120,
     )?;
     set_i32(
         session,
@@ -247,9 +255,18 @@ fn is_sync_sample(sample: &CMSampleBuffer) -> bool {
                 if arr.count() == 0 {
                     return true;
                 }
-                let first = arr.value_at_index(0);
-                // If the dict says NotSync = true, it's a delta frame.
-                !cf_dict_get_bool(first, unsafe { kCMSampleAttachmentKey_NotSync })
+                // Core Media returns an untyped array of CFDictionary attachments.
+                // Its contents are borrowed for the lifetime of the array.
+                let first = arr.value_at_index(0).cast::<CFDictionary>();
+                let Some(dict) = first.as_ref() else {
+                    return true;
+                };
+                let value = dict.value(std::ptr::from_ref(kCMSampleAttachmentKey_NotSync).cast());
+                !value
+                    .cast::<CFType>()
+                    .as_ref()
+                    .and_then(CFType::downcast_ref::<CFBoolean>)
+                    .is_some_and(CFBoolean::value)
             }
         }
     }
@@ -268,9 +285,4 @@ fn invalid_time() -> CMTime {
         flags: objc2_core_media::CMTimeFlags::empty(),
         epoch: 0,
     }
-}
-
-unsafe fn cf_dict_get_bool(dict: &CFDictionary, key: &CFString) -> bool {
-    let value = unsafe { dict.get_unchecked(key) };
-    value.is_some_and(CFBoolean::value)
 }

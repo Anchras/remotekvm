@@ -14,7 +14,7 @@ use futures_util::{SinkExt, Stream, StreamExt};
 use remotekvm_protocol::ChannelMessage;
 use remotekvm_transport::PeerSession;
 use serde_json::{json, Value};
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 
 use crate::media::{DecodedVideoFrame, MediaPipeline};
@@ -26,7 +26,7 @@ const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct ClientSession {
     peer: Arc<PeerSession>,
     media: MediaPipeline,
-    signaling_task: JoinHandle<()>,
+    shutdown: watch::Sender<bool>,
 }
 
 impl ClientSession {
@@ -34,9 +34,15 @@ impl ClientSession {
         self.peer.send(msg).await
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.peer.is_closed()
+    }
+
     pub async fn close(&self) -> Result<()> {
-        self.signaling_task.abort();
-        self.peer.close().await
+        self.shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(3), self.shutdown.closed())
+            .await
+            .context("timed out closing the remote session")
     }
 
     pub fn latest_video_frame(&self) -> Option<DecodedVideoFrame> {
@@ -46,7 +52,7 @@ impl ClientSession {
 
 impl Drop for ClientSession {
     fn drop(&mut self) {
-        self.signaling_task.abort();
+        self.shutdown.send_replace(true);
     }
 }
 
@@ -67,10 +73,7 @@ pub async fn establish_session(
 
     let session = Arc::new(PeerSession::offerer().await?);
     let media = MediaPipeline::new();
-    media
-        .attach_to_session(&session)
-        .await
-        .context("failed to attach client media receive pipeline")?;
+    media.attach_to_session(&session);
 
     let (mut write, mut read) = ws.split();
 
@@ -105,10 +108,15 @@ pub async fn establish_session(
 
     let signaling_session = session.clone();
     let signaling_session_id = session_id.to_string();
-    let signaling_task = tokio::spawn(async move {
+    let (shutdown, mut stop) = watch::channel(false);
+    tokio::spawn(async move {
         let mut local_ice_done = false;
         loop {
             tokio::select! {
+                _ = stop.changed() => {
+                    let _ = write.close().await;
+                    break;
+                }
                 msg = read.next() => {
                     let Some(msg) = msg else { break };
                     match msg {
@@ -142,13 +150,21 @@ pub async fn establish_session(
                 }
             }
         }
+        // Includes cancellation during connect, when the UI drops the
+        // pending result without an explicit ClientSession::close call.
+        if let Err(error) = signaling_session.close().await {
+            tracing::warn!(%error, "closing WebRTC session failed");
+        }
     });
 
-    session.wait_channel_open(CHANNEL_OPEN_TIMEOUT).await?;
+    if let Err(error) = session.wait_channel_open(CHANNEL_OPEN_TIMEOUT).await {
+        shutdown.send_replace(true);
+        return Err(error);
+    }
     Ok(ClientSession {
         peer: session,
         media,
-        signaling_task,
+        shutdown,
     })
 }
 
@@ -187,4 +203,100 @@ async fn handle_signal(text: &str, session: &PeerSession) -> Result<Value> {
         }
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{AuthFlow, LoopbackReceiver};
+    use crate::server_client::ApiClient;
+    use remotekvm_protocol::{ControlMessage, PROTOCOL_VERSION};
+
+    // scripts/smoke.py runs an isolated server, mock identity provider and agent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires a live agent and isolated test server"]
+    async fn live_desktop_round_trip() -> Result<()> {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("remotekvm_client=info")
+            .with_test_writer()
+            .try_init();
+        let base = std::env::var("RKVM_SMOKE_SERVER")?;
+        let machine_id = std::env::var("RKVM_SMOKE_MACHINE")?;
+        let receiver = LoopbackReceiver::bind()?;
+        let url = AuthFlow::new(&base).login_url(&receiver.redirect_uri());
+        let (response, token) = tokio::join!(
+            reqwest::Client::new()
+                .get(url)
+                .header("X-Smoke-Auth", std::env::var("RKVM_SMOKE_AUTH")?)
+                .send(),
+            receiver.wait_for_token(Duration::from_secs(10))
+        );
+        response?.error_for_status()?;
+        let token = token?;
+        let mut api = ApiClient::new(&format!("{base}/api"));
+        api.set_token(&token);
+        api.get_me().await?;
+        assert!(api
+            .get_machines()
+            .await?
+            .iter()
+            .any(|m| m.id == machine_id && m.online));
+        let (device, queue) = crate::render::headless_device().await.context("no GPU")?;
+        let mut renderer =
+            egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, None, 1);
+        let ctx = egui::Context::default();
+        for pass in 1..=2 {
+            let start = std::time::Instant::now();
+            let id = api.connect_machine(&machine_id).await?.session_id;
+            let session = establish_session(&base.replace("http://", "ws://"), &token, &id).await?;
+            session
+                .send(&ChannelMessage::Control(ControlMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    client_name: "RemoteKVM smoke test".into(),
+                }))
+                .await?;
+            let reply = tokio::time::timeout(Duration::from_secs(10), session.peer.recv()).await?;
+            assert!(matches!(
+                reply,
+                Some(ChannelMessage::Control(ControlMessage::HostInfo { .. }))
+            ));
+            let frame = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(frame) = session.latest_video_frame() {
+                        break frame;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .context("no decoded video from the agent")?;
+            let mut video = crate::render::VideoTexture::default();
+            let pixels = crate::render::render_to_rgba(
+                &device,
+                &queue,
+                &mut renderer,
+                &ctx,
+                640,
+                360,
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        video.show_frame(ui, &frame).unwrap();
+                    });
+                },
+            );
+            assert!(
+                pixels.chunks_exact(4).any(|p| p != &pixels[0..4]),
+                "blank render"
+            );
+            eprintln!(
+                "Session {pass} received {}x{} video and a control reply in {:?}",
+                frame.width,
+                frame.height,
+                start.elapsed()
+            );
+            session.close().await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
+    }
 }

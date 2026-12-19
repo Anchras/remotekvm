@@ -1,7 +1,7 @@
 // Windows-specific agent implementation.
 //
 // Architecture:
-//   - Service Controller: runs in Session 0, manages persistent server connection
+//   - Service Controller: runs in Session 0 and supervises interactive agents
 //   - Session Agent: runs in active user session, handles capture + encode + WebRTC
 
 pub mod audio;
@@ -10,18 +10,13 @@ pub mod encode;
 pub mod input;
 pub mod service;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
-use webrtc::api::media_engine::MIME_TYPE_H264;
 use webrtc::media::Sample;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
-use webrtc::rtp_transceiver::{RTCPFeedback, TYPE_RTCP_FB_NACK};
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
-use webrtc::track::track_local::TrackLocal;
 
 use crate::signaling::AgentControlState;
 use capture::DxgiCapturer;
@@ -44,7 +39,7 @@ pub struct VideoPipeline {
 
 impl VideoPipeline {
     pub async fn start(
-        peer_connection: Arc<RTCPeerConnection>,
+        track: Arc<TrackLocalStaticSample>,
         config: VideoConfig,
     ) -> Result<Option<Self>> {
         let (encoded_tx, encoded_rx) = mpsc::channel::<EncodedFrame>(8);
@@ -56,28 +51,6 @@ impl VideoPipeline {
             encoded_tx,
         )?);
         let capturer = Arc::new(DxgiCapturer::new(config.width, config.height, config.fps)?);
-
-        let track = Arc::new(TrackLocalStaticSample::new(
-            RTCRtpCodecCapability {
-                mime_type: MIME_TYPE_H264.to_owned(),
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line:
-                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-                        .to_owned(),
-                rtcp_feedback: vec![RTCPFeedback {
-                    typ: TYPE_RTCP_FB_NACK.to_owned(),
-                    parameter: "pli".to_owned(),
-                }],
-            },
-            "video".to_owned(),
-            "remotekvm".to_owned(),
-        ));
-
-        peer_connection
-            .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
-            .await
-            .context("add WebRTC H.264 video track")?;
 
         let (frame_tx, mut frame_rx) = mpsc::channel(4);
         let capture_task = {

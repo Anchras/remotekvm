@@ -17,11 +17,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use remotekvm_transport::PeerSession;
-use rtp::header::Header as RtpHeader;
-use rtp::packet::Packet as RtpPacket;
 use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
-use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
-use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoPixelFormat {
@@ -604,28 +600,10 @@ impl MediaPipeline {
         self.video_sink.latest()
     }
 
-    /// Add recv-only media transceivers and install an inbound track reader.
-    ///
-    /// This must run before `create_offer` so the offer advertises that the
-    /// client is prepared to receive desktop video and audio.
-    pub async fn attach_to_session(&self, session: &PeerSession) -> Result<()> {
+    /// PeerSession already declares the receive tracks. Install the reader
+    /// before negotiation so the first keyframe cannot race its registration.
+    pub fn attach_to_session(&self, session: &PeerSession) {
         let pc = session.peer_connection();
-        let recv_only = |direction| RTCRtpTransceiverInit {
-            direction,
-            send_encodings: Vec::new(),
-        };
-
-        pc.add_transceiver_from_kind(
-            RTPCodecType::Video,
-            Some(recv_only(RTCRtpTransceiverDirection::Recvonly)),
-        )
-        .await?;
-        pc.add_transceiver_from_kind(
-            RTPCodecType::Audio,
-            Some(recv_only(RTCRtpTransceiverDirection::Recvonly)),
-        )
-        .await?;
-
         let pipeline = self.clone();
         pc.on_track(Box::new(move |track, _receiver, _transceiver| {
             let pipeline = pipeline.clone();
@@ -653,8 +631,6 @@ impl MediaPipeline {
                 });
             })
         }));
-
-        Ok(())
     }
 
     fn handle_packet(&self, kind: RTPCodecType, packet: EncodedMediaPacket) -> Result<()> {
@@ -1218,7 +1194,6 @@ mod platform {
     struct WindowsH264DecoderState {
         rtp: H264AccessUnitAssembler,
         media_foundation: Option<MediaFoundationH264Decoder>,
-        pending_frames: VecDeque<DecodedVideoFrame>,
         sps: Option<Bytes>,
         pps: Option<Bytes>,
     }
@@ -1226,10 +1201,6 @@ mod platform {
     #[cfg(target_os = "windows")]
     impl WindowsH264DecoderState {
         fn decode(&mut self, packet: EncodedMediaPacket) -> Result<Option<DecodedVideoFrame>> {
-            if let Some(frame) = self.pending_frames.pop_front() {
-                return Ok(Some(frame));
-            }
-
             let Some(access_unit) = self.rtp.push_rtp(packet)? else {
                 return Ok(None);
             };
@@ -1249,9 +1220,11 @@ mod platform {
                 .media_foundation
                 .as_mut()
                 .expect("decoder was just initialized");
-            self.pending_frames
-                .extend(decoder.decode(&access_unit.annex_b, access_unit.presentation_time())?);
-            Ok(self.pending_frames.pop_front())
+            // Drain the decoder and present the newest frame. Returning a queued
+            // frame before processing this packet would drop part of the next NAL.
+            Ok(decoder
+                .decode(&access_unit.annex_b, access_unit.presentation_time())?
+                .pop())
         }
 
         fn observe_annex_b_sample(&mut self, sample: &Bytes) {
@@ -1780,36 +1753,14 @@ mod platform {
 
 #[derive(Debug, Default)]
 struct H264DecodeState {
-    depacketizer: rtp::codecs::h264::H264Packet,
+    assembler: H264AccessUnitAssembler,
     sps: Option<Bytes>,
     pps: Option<Bytes>,
 }
 
 impl H264DecodeState {
     fn push_rtp(&mut self, packet: EncodedMediaPacket) -> Result<Option<H264AccessUnit>> {
-        use rtp::packetizer::Depacketizer;
-
-        let timestamp = packet.timestamp;
-        let rtp = RtpPacket {
-            header: RtpHeader {
-                version: 2,
-                marker: packet.marker,
-                payload_type: packet.payload_type,
-                sequence_number: packet.sequence_number,
-                timestamp: packet.timestamp,
-                ..Default::default()
-            },
-            payload: packet.payload,
-        };
-        let annex_b = self
-            .depacketizer
-            .depacketize(&rtp.payload)
-            .context("failed to depacketize H.264 RTP payload")?;
-        if annex_b.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(H264AccessUnit { annex_b, timestamp }))
-        }
+        self.assembler.push_rtp(packet)
     }
 
     fn observe_annex_b_sample(&mut self, sample: &Bytes) {
@@ -2055,6 +2006,52 @@ fn copy_strided_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires the libopus shared library"]
+    async fn live_opus_round_trip() -> Result<()> {
+        let client = PeerSession::offerer().await?;
+        let agent = PeerSession::answerer().await?;
+        let sink = Arc::new(BufferedAudioSink::default());
+        let media = MediaPipeline {
+            video_decoder: Arc::new(NoopVideoDecoder),
+            video_sink: Arc::new(LatestVideoFrameSink::default()),
+            audio_decoder: Arc::new(OpusAudioDecoder::new()?),
+            audio_sink: sink.clone(),
+        };
+        media.attach_to_session(&client);
+        let track = agent.add_opus_track().await?;
+        client.create_offer().await?;
+        agent
+            .accept_offer(&client.wait_ice_gathering().await?)
+            .await?;
+        client
+            .set_answer(&agent.wait_ice_gathering().await?)
+            .await?;
+        agent.wait_channel_open(Duration::from_secs(5)).await?;
+        // A 20 ms Opus silence packet exercises real RTP and libopus without
+        // capturing or playing anything on the developer's audio devices.
+        let sample = webrtc::media::Sample {
+            data: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+            duration: Duration::from_millis(20),
+            ..Default::default()
+        };
+        let frame = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                track.write_sample(&sample).await?;
+                tokio::time::sleep(sample.duration).await;
+                if let Some(frame) = sink.drain().pop() {
+                    return Ok::<_, anyhow::Error>(frame);
+                }
+            }
+        })
+        .await??;
+        client.close().await?;
+        agent.close().await?;
+        assert_eq!((frame.sample_rate_hz, frame.channels), (48_000, 2));
+        assert_eq!(frame.data.len(), 960 * 2 * std::mem::size_of::<f32>());
+        Ok(())
+    }
 
     #[test]
     fn no_op_decoders_accept_encoded_packets_without_panic() {

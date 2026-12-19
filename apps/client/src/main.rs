@@ -31,6 +31,13 @@ use config::Config;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Media Foundation can run on any Tokio worker. Hold an implicit MTA
+    // for the process without changing the GUI thread's apartment model.
+    #[cfg(windows)]
+    let _mta = unsafe {
+        ::windows::core::Owned::new(::windows::Win32::System::Com::CoIncrementMTAUsage()?)
+    };
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -131,12 +138,12 @@ async fn main() -> Result<()> {
                 let _ = egui_state.on_window_event(&window, &event);
 
                 match event {
-                    winit::event::WindowEvent::Resized(new_size) => {
-                        if new_size.width > 0 && new_size.height > 0 {
-                            config.width = new_size.width;
-                            config.height = new_size.height;
-                            surface.configure(&device, &config);
-                        }
+                    winit::event::WindowEvent::Resized(new_size)
+                        if new_size.width > 0 && new_size.height > 0 =>
+                    {
+                        config.width = new_size.width;
+                        config.height = new_size.height;
+                        surface.configure(&device, &config);
                     }
                     winit::event::WindowEvent::CloseRequested => {
                         window_target.exit();

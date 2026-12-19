@@ -4,19 +4,14 @@
 // Capture and encode share the SCStream sample-handler dispatch queue, so encode is invoked
 // synchronously on the capture callback — keeps end-to-end pipeline depth at one frame.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
-use webrtc::api::media_engine::MIME_TYPE_H264;
 use webrtc::media::Sample;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
-use webrtc::rtp_transceiver::{RTCPFeedback, TYPE_RTCP_FB_NACK};
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
-use webrtc::track::track_local::TrackLocal;
 
 pub mod annex_b;
 pub mod capture;
@@ -35,20 +30,18 @@ pub struct VideoConfig {
 
 pub struct VideoPipeline {
     capturer: Option<Capturer>,
+    encoder: Arc<Encoder>,
     drain_task: JoinHandle<()>,
 }
 
 impl VideoPipeline {
-    pub async fn start(
-        peer_connection: Arc<RTCPeerConnection>,
-        config: VideoConfig,
-    ) -> Result<Self> {
+    pub async fn start(track: Arc<TrackLocalStaticSample>, config: VideoConfig) -> Result<Self> {
         if config.fps == 0 {
             anyhow::bail!("macOS video fps must be non-zero");
         }
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<EncodedFrame>();
-        let capturer = tokio::task::spawn_blocking(move || {
+        let (capturer, encoder) = tokio::task::spawn_blocking(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
@@ -61,44 +54,19 @@ impl VideoPipeline {
                     },
                     tx,
                 )?);
-                Capturer::start(
+                let capturer = Capturer::start(
                     CapturerConfig {
                         width: config.width,
                         height: config.height,
                         fps: config.fps,
                     },
-                    encoder,
+                    encoder.clone(),
                 )
-                .await
+                .await?;
+                Ok::<_, anyhow::Error>((capturer, encoder))
             })
         })
         .await??;
-
-        let track = Arc::new(TrackLocalStaticSample::new(
-            RTCRtpCodecCapability {
-                mime_type: MIME_TYPE_H264.to_owned(),
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line:
-                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-                        .to_owned(),
-                rtcp_feedback: vec![RTCPFeedback {
-                    typ: TYPE_RTCP_FB_NACK.to_owned(),
-                    parameter: "pli".to_owned(),
-                }],
-            },
-            "video".to_owned(),
-            "remotekvm".to_owned(),
-        ));
-
-        if let Err(error) = peer_connection
-            .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
-            .await
-            .context("add WebRTC H.264 video track")
-        {
-            stop_capturer(capturer).await?;
-            return Err(error);
-        }
 
         let drain_task = tokio::spawn(write_h264_samples(
             rx,
@@ -108,8 +76,13 @@ impl VideoPipeline {
 
         Ok(Self {
             capturer: Some(capturer),
+            encoder,
             drain_task,
         })
+    }
+
+    pub fn request_keyframe(&self) {
+        self.encoder.request_keyframe();
     }
 
     pub async fn stop(mut self) -> Result<()> {

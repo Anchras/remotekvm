@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncCommonRateControlMode_CBR, eAVEncH264VLevel3_1, eAVEncH264VProfile_ConstrainedBase,
+    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_ConstrainedBase,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
     IMFMediaBuffer, IMFSample, IMFTransform, IWMVideoForceKeyFrame, MFCreateMediaType,
@@ -29,7 +29,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS, MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_VERSION,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_VERSION,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
@@ -576,24 +576,15 @@ impl NvencState {
             .input_texture
             .cast()
             .context("cast NVENC input texture to D3D11 resource")?;
-        // DXGI_FORMAT_NV12 is two subresources: Y (0) and interleaved UV (1).
-        // UpdateSubresource ignores DepthPitch for a 2D texture, so writing the
-        // packed buffer into subresource 0 leaves chroma uninitialized.
+        // D3D11 addresses mip/array slices only. Both planes are contiguous
+        // in subresource zero. Separate plane indices are a D3D12 feature.
         unsafe {
             self.context.UpdateSubresource(
                 &resource,
                 0,
                 None,
-                planes.y.as_ptr().cast(),
+                nv12.as_ptr().cast(),
                 planes.y_row_pitch,
-                0,
-            );
-            self.context.UpdateSubresource(
-                &resource,
-                1,
-                None,
-                planes.uv.as_ptr().cast(),
-                planes.uv_row_pitch,
                 0,
             );
         }
@@ -1766,7 +1757,7 @@ fn configure_h264_transform(transform: &IMFTransform, config: &EncoderConfig) ->
             &MF_MT_MPEG2_PROFILE,
             eAVEncH264VProfile_ConstrainedBase.0 as u32,
         )?;
-        output_type.SetUINT32(&MF_MT_MPEG2_LEVEL, eAVEncH264VLevel3_1.0 as u32)?;
+        // Let the transform select a level compatible with the frame size and rate.
         output_type.SetUINT32(&MF_LOW_LATENCY, 1)?;
         output_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         output_type.SetUINT64(

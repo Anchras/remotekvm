@@ -203,12 +203,8 @@ async fn run_controller(
     mut events: mpsc::UnboundedReceiver<ServiceEvent>,
     foreground: bool,
 ) -> Result<()> {
-    let (_server, _requests) =
-        crate::server_client::ServerClient::connect(&config.server_url, &config.registration_token)
-            .await
-            .context("connect service controller to server")?;
-    info!("service controller connected to server");
-
+    // Only the interactive child registers. A second socket in Session 0
+    // would compete for its relay slot without ever servicing offers.
     let mut sessions = SessionAgents::new(config);
     sessions.reconcile_active_sessions()?;
 

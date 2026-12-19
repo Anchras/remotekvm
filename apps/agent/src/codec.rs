@@ -21,8 +21,7 @@ pub struct Nv12Planes<'a> {
 
 /// Split a tightly packed NV12 buffer into its Y and interleaved UV planes.
 ///
-/// D3D11 `DXGI_FORMAT_NV12` exposes those planes as subresource 0 and 1.
-/// Uploading the whole buffer to subresource 0 writes only luma.
+/// Both planes belong to a single D3D11 subresource with the same row pitch.
 pub fn split_nv12(nv12: &[u8], width: u32, height: u32) -> Result<Nv12Planes<'_>> {
     if width == 0 || height == 0 {
         bail!("NV12 dimensions must be non-zero");
@@ -182,9 +181,40 @@ fn annex_b_units(data: &[u8]) -> Vec<AnnexBNal> {
     units
 }
 
+/// DXGI duplicates the native desktop, which may differ from the encoder size.
+/// Sample pixel centers and preserve whole BGRA pixels, including the alpha byte.
+pub fn resize_bgra(data: &[u8], src: (u32, u32), dst: (u32, u32)) -> Result<Vec<u8>> {
+    let (sw, sh) = (src.0 as usize, src.1 as usize);
+    let (dw, dh) = (dst.0 as usize, dst.1 as usize);
+    if [sw, sh, dw, dh].iter().any(|&v| v == 0 || v > 16384) || data.len() != sw * sh * 4 {
+        bail!("invalid BGRA dimensions or buffer length");
+    }
+    let columns: Vec<_> = (0..dw).map(|x| (2 * x + 1) * sw / (2 * dw) * 4).collect();
+    let mut out = vec![0; dw * dh * 4];
+    for (y, row) in out.chunks_exact_mut(dw * 4).enumerate() {
+        let start = (2 * y + 1) * sh / (2 * dh) * sw * 4;
+        let pixels = &data[start..start + sw * 4];
+        for (pixel, &x) in row.chunks_exact_mut(4).zip(&columns) {
+            pixel.copy_from_slice(&pixels[x..x + 4]);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_preserves_channels_and_row_boundaries() {
+        let src: Vec<u8> = (0..32).collect();
+        let dst = resize_bgra(&src, (4, 2), (2, 2)).unwrap();
+        assert_eq!(
+            dst,
+            [&src[4..8], &src[12..16], &src[20..24], &src[28..32]].concat()
+        );
+        assert!(resize_bgra(&src, (3, 2), (2, 2)).is_err());
+    }
 
     #[test]
     fn splits_packed_nv12_into_luma_and_chroma() {

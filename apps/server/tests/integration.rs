@@ -53,6 +53,29 @@ impl TestServer {
     }
 }
 
+// Each test owns a database. Wait for the WebSocket handlers' final writes
+// before SQLx attempts to drop it, and verify that no session is left open.
+async fn wait_for_disconnects(pool: &PgPool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let idle: bool = sqlx::query_scalar(
+                "SELECT NOT EXISTS(SELECT 1 FROM machines WHERE online)
+                 AND NOT EXISTS(SELECT 1 FROM sessions WHERE status <> 'ended')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("server did not clean up disconnected agents and sessions");
+    pool.close().await;
+}
+
 fn build_state(pool: PgPool, workos_api_base: String) -> Arc<AppState> {
     let config = Config {
         port: 0,
@@ -787,7 +810,7 @@ async fn shared_machines_are_visible_and_connectable_to_members_only(pool: PgPoo
     .await
     .unwrap();
 
-    let srv = spawn(build_state(pool, "http://unused".into())).await;
+    let srv = spawn(build_state(pool.clone(), "http://unused".into())).await;
     let (machine_id, reg_token) = register_machine(&srv, &owner_jwt, "Shared-Box").await;
 
     let resp = srv
@@ -876,6 +899,7 @@ async fn shared_machines_are_visible_and_connectable_to_members_only(pool: PgPoo
     assert_eq!(resp.status(), 404, "outsiders cannot connect");
 
     drop(agent_ws);
+    wait_for_disconnects(&pool).await;
 }
 
 #[sqlx::test]
@@ -1046,6 +1070,8 @@ async fn signaling_relay_end_to_end(pool: PgPool) {
         .unwrap();
     assert_eq!(list["sessions"][0]["id"], session_id);
     assert_eq!(list["sessions"][0]["status"], "ended");
+    drop(agent_ws);
+    wait_for_disconnects(&pool).await;
 }
 
 /// A compromised agent (holding a valid token for machine B) must not be able
@@ -1132,7 +1158,10 @@ async fn agent_cannot_relay_signaling_for_foreign_session(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(status, "pending", "foreign answer must not activate session");
+    assert_eq!(
+        status, "pending",
+        "foreign answer must not activate session"
+    );
 
     // The legitimate owner (agent A) can still answer — the guard does not block it.
     agent_a
@@ -1152,6 +1181,8 @@ async fn agent_cannot_relay_signaling_for_foreign_session(pool: PgPool) {
         }
         other => panic!("client expected ConnectResponse, got {other:?}"),
     }
+    drop((client_ws, agent_a, agent_b));
+    wait_for_disconnects(&pool).await;
 }
 // ---------------------------------------------------------------------------
 // Native loopback login flow
@@ -1285,7 +1316,7 @@ async fn reconnecting_agent_keeps_machine_online(pool: PgPool) {
     // socket's teardown must not evict the newer registration.
     let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
     let jwt = jwt_for(user, "owner@example.com");
-    let srv = spawn(build_state(pool, "http://unused".into())).await;
+    let srv = spawn(build_state(pool.clone(), "http://unused".into())).await;
     let (machine_id, reg_token) = register_machine(&srv, &jwt, "Workstation").await;
 
     async fn connect_ok(srv: &TestServer, jwt: &str, machine_id: &str) -> bool {
@@ -1315,7 +1346,7 @@ async fn reconnecting_agent_keeps_machine_online(pool: PgPool) {
 
     // Agent B connects for the same machine; A's slot is superseded and A's
     // socket tears down. The machine must remain reachable via B.
-    let _agent_b =
+    let agent_b =
         tokio_tungstenite::connect_async(srv.ws_url(&format!("/agent?token={reg_token}")))
             .await
             .unwrap()
@@ -1327,6 +1358,8 @@ async fn reconnecting_agent_keeps_machine_online(pool: PgPool) {
         connect_ok(&srv, &jwt, &machine_id).await,
         "machine should stay online after a reconnect superseded the old socket"
     );
+    drop(agent_b);
+    wait_for_disconnects(&pool).await;
 }
 
 #[sqlx::test]
@@ -1338,7 +1371,7 @@ async fn webrtc_datachannel_establishes_through_relay(pool: PgPool) {
     // and we use non-trickle ICE (candidates embedded in the offer/answer SDP).
     let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
     let jwt = jwt_for(user, "owner@example.com");
-    let srv = spawn(build_state(pool, "http://unused".into())).await;
+    let srv = spawn(build_state(pool.clone(), "http://unused".into())).await;
     let (machine_id, reg_token) = register_machine(&srv, &jwt, "Workstation").await;
 
     // Agent and client connect their signaling WebSockets.
@@ -1439,6 +1472,8 @@ async fn webrtc_datachannel_establishes_through_relay(pool: PgPool) {
 
     client.close().await.unwrap();
     agent.close().await.unwrap();
+    drop((client_ws, agent_ws));
+    wait_for_disconnects(&pool).await;
 }
 
 // ---------------------------------------------------------------------------

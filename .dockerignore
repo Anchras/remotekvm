@@ -1,0 +1,13 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**/Cargo.toml
+!apps/
+!apps/**/Cargo.toml
+!apps/server/src/
+!apps/server/src/**
+!apps/server/migrations/
+!apps/server/migrations/**
+!crates/**/src/
+!crates/**/src/**

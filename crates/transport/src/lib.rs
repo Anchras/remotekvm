@@ -1,22 +1,15 @@
-// WebRTC transport wrapper for RemoteKVM.
-//
-// v0 contract:
-//   - One PeerConnection per session.
-//   - One outbound video track (H.265 in v0, negotiated later) host -> client.
-//   - One outbound audio track (Opus) host -> client.
-//   - One bidirectional DataChannel `control` for InputEvent + ControlMessage.
-//
-// Signaling for v0 is out-of-band stdin/stdout SDP paste — see apps/host and apps/client.
-// The SaaS coordination server replaces that in v1.
+//! WebRTC session negotiated over the coordination server. The client offers
+//! one H.264-capable video section, one audio section and a control DataChannel.
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use remotekvm_protocol::{decode, encode, ChannelMessage};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{mpsc, watch, Mutex, Notify};
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::media_engine::MIME_TYPE_OPUS;
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::RTCDataChannel;
@@ -26,9 +19,12 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
 use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
+use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+use webrtc::track::track_local::TrackLocal;
 
 /// Build a PeerConnection with sane low-latency defaults.
 ///
@@ -73,6 +69,7 @@ pub struct PeerSession {
     incoming: Mutex<mpsc::UnboundedReceiver<ChannelMessage>>,
     local_ice: Mutex<mpsc::UnboundedReceiver<String>>,
     channel_open: Arc<Notify>,
+    closed: watch::Receiver<bool>,
 }
 
 impl PeerSession {
@@ -84,19 +81,22 @@ impl PeerSession {
         let channel_open = Arc::new(Notify::new());
 
         wire_ice(&pc, ice_tx);
-        wire_connection_state(&pc);
+        let (close_tx, closed) = watch::channel(false);
+        wire_connection_state(&pc, close_tx.clone());
 
-        pc.add_transceiver_from_kind(
-            RTPCodecType::Video,
-            Some(RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Recvonly,
-                send_encodings: vec![],
-            }),
-        )
-        .await?;
+        for kind in [RTPCodecType::Video, RTPCodecType::Audio] {
+            pc.add_transceiver_from_kind(
+                kind,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    send_encodings: vec![],
+                }),
+            )
+            .await?;
+        }
 
         let dc = pc.create_data_channel(CONTROL_CHANNEL, None).await?;
-        wire_data_channel(&dc, incoming_tx, channel_open.clone());
+        wire_data_channel(&dc, incoming_tx, channel_open.clone(), close_tx);
 
         Ok(Self {
             pc,
@@ -104,6 +104,7 @@ impl PeerSession {
             incoming: Mutex::new(incoming_rx),
             local_ice: Mutex::new(ice_rx),
             channel_open,
+            closed,
         })
     }
 
@@ -117,7 +118,8 @@ impl PeerSession {
         let control: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
 
         wire_ice(&pc, ice_tx);
-        wire_connection_state(&pc);
+        let (close_tx, closed) = watch::channel(false);
+        wire_connection_state(&pc, close_tx.clone());
 
         let control_slot = control.clone();
         let open = channel_open.clone();
@@ -125,10 +127,11 @@ impl PeerSession {
             let control_slot = control_slot.clone();
             let incoming_tx = incoming_tx.clone();
             let open = open.clone();
+            let close_tx = close_tx.clone();
             Box::pin(async move {
                 if dc.label() == CONTROL_CHANNEL {
-                    wire_data_channel(&dc, incoming_tx, open);
-                    *control_slot.lock().await = Some(dc);
+                    *control_slot.lock().await = Some(dc.clone());
+                    wire_data_channel(&dc, incoming_tx, open, close_tx);
                 }
             })
         }));
@@ -139,6 +142,7 @@ impl PeerSession {
             incoming: Mutex::new(incoming_rx),
             local_ice: Mutex::new(ice_rx),
             channel_open,
+            closed,
         })
     }
 
@@ -212,7 +216,17 @@ impl PeerSession {
 
     /// Await the next inbound [`ChannelMessage`] from the peer.
     pub async fn recv(&self) -> Option<ChannelMessage> {
-        self.incoming.lock().await.recv().await
+        let mut closed = self.closed.clone();
+        let mut incoming = self.incoming.lock().await;
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|done| *done) => None,
+            msg = incoming.recv() => msg,
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.closed.borrow()
     }
 
     /// Wait until the control channel is open, or time out.
@@ -228,6 +242,30 @@ impl PeerSession {
     /// The underlying peer connection (for adding media tracks, etc.).
     pub fn peer_connection(&self) -> &Arc<RTCPeerConnection> {
         &self.pc
+    }
+
+    /// Advertise a 48 kHz stereo Opus track before answering an offer.
+    pub async fn add_opus_track(&self) -> Result<Arc<TrackLocalStaticSample>> {
+        let track = Arc::new(TrackLocalStaticSample::new(
+            RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48_000,
+                channels: 2,
+                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                rtcp_feedback: vec![],
+            },
+            "audio".to_owned(),
+            "remotekvm".to_owned(),
+        ));
+
+        let sender = self
+            .pc
+            .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .context("add WebRTC Opus audio track")?;
+
+        tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
+        Ok(track)
     }
 
     /// Close the session.
@@ -250,9 +288,15 @@ fn wire_ice(pc: &Arc<RTCPeerConnection>, ice_tx: mpsc::UnboundedSender<String>) 
     }));
 }
 
-fn wire_connection_state(pc: &Arc<RTCPeerConnection>) {
+fn wire_connection_state(pc: &Arc<RTCPeerConnection>, close_tx: watch::Sender<bool>) {
     pc.on_peer_connection_state_change(Box::new(move |state: RTCPeerConnectionState| {
         tracing::debug!(?state, "peer connection state changed");
+        if matches!(
+            state,
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+        ) {
+            close_tx.send_replace(true);
+        }
         Box::pin(async {})
     }));
 }
@@ -261,7 +305,14 @@ fn wire_data_channel(
     dc: &Arc<RTCDataChannel>,
     incoming_tx: mpsc::UnboundedSender<ChannelMessage>,
     channel_open: Arc<Notify>,
+    close_tx: watch::Sender<bool>,
 ) {
+    // WebRTC holds the on_message sender even after the channel closes.
+    // Wake recv explicitly so capture stops on disconnect.
+    dc.on_close(Box::new(move || {
+        close_tx.send_replace(true);
+        Box::pin(async {})
+    }));
     dc.on_open(Box::new(move || {
         channel_open.notify_one();
         Box::pin(async {})
@@ -323,6 +374,8 @@ mod tests {
         let agent = Arc::new(PeerSession::answerer().await.unwrap());
 
         let offer = client.create_offer().await.unwrap();
+        assert_eq!(offer.matches("m=video ").count(), 1);
+        assert_eq!(offer.matches("m=audio ").count(), 1);
         let answer = agent.accept_offer(&offer).await.unwrap();
         client.set_answer(&answer).await.unwrap();
 
@@ -366,6 +419,10 @@ mod tests {
         }
 
         client.close().await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(8), agent.recv())
+            .await
+            .expect("remote close must release the agent")
+            .is_none());
         agent.close().await.unwrap();
     }
 }
