@@ -8,12 +8,12 @@ desktop client defaults to this origin. Start a registered agent with
 `--server-url wss://remotekvm.anchras.com/agent` and supply its token via
 `RKVM_REGISTRATION_TOKEN`. See [production operations](docs/deploy/production.md).
 
-The production check used a passkey-authenticated session with the Anchras
-product authorization API. It verified the hosted callback, loopback return,
-profile, machine list and two secure WebSocket signaling sessions with a
-temporary simulated agent. The local macOS check covers actual video and
-the native client with a test issuer. A full interactive browser login on
-the hosted client and a desktop session between two machines remain to be tested.
+The macOS desktop client completed browser sign-in with the live Anchras
+deployment, loaded **My Machines** and restored its session on relaunch.
+With the old Compose deployment stopped, the hosted smoke test verified a
+second browser sign-in, two secure WebSocket exchanges and session cleanup
+with a temporary simulated agent. The local macOS check covers actual video.
+A desktop session between two machines remains to be tested.
 
 ## Reproduce the local session
 
@@ -44,7 +44,7 @@ removes its database on exit.
 | Input | DataChannel input delivery through the signaling server and pointer coordinate mapping tests | OS event injection with Accessibility permission on macOS and SendInput on Windows |
 | Audio | Opus over WebRTC decoded to 48 kHz stereo PCM | Windows WASAPI capture through audible playback. The Mac agent currently sends video only |
 | Windows | x86-64 GNU client and agent cross-builds, including a release agent | DXGI, NVENC, Media Foundation, service and interactive session behavior on Windows |
-| Server | IPv4 and IPv6 HTTPS, Anchras sign-in and WSS relay, tenant isolation, PostgreSQL migrations, local WorkOS and Stripe tests | Interactive sign-in, production billing and two-machine connectivity over Tailscale |
+| Server | IPv4 and IPv6 HTTPS, Anchras sign-in and WSS relay, tenant isolation, PostgreSQL migrations, local WorkOS and Stripe tests | Production billing and two-machine connectivity over Tailscale |
 
 ## Development checks
 

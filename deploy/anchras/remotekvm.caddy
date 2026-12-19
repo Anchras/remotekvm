@@ -1,4 +1,4 @@
 remotekvm.anchras.com {
 	# No access log. Callback and signaling query strings carry credentials.
-	reverse_proxy 127.0.0.1:8490
+	reverse_proxy anchras-ct-bd2579b4b5aa4673a59df6dd23aea602.tail99085.ts.net:8080
 }
