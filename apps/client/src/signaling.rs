@@ -224,11 +224,30 @@ mod tests {
         let machine_id = std::env::var("RKVM_SMOKE_MACHINE")?;
         let receiver = LoopbackReceiver::bind()?;
         let url = AuthFlow::new(&base).login_url(&receiver.redirect_uri());
+        // Emulate the browser without forwarding the callback cookie to the issuer.
+        let browser = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let init = browser.get(url).send().await?.error_for_status()?;
+        let cookie = init.headers()["set-cookie"]
+            .to_str()?
+            .split(';')
+            .next()
+            .unwrap();
+        let auth = browser
+            .get(init.headers()["location"].to_str()?)
+            .header("X-Smoke-Auth", std::env::var("RKVM_SMOKE_AUTH")?)
+            .send()
+            .await?
+            .error_for_status()?;
+        let callback = browser
+            .get(auth.headers()["location"].to_str()?)
+            .header("cookie", cookie)
+            .send()
+            .await?
+            .error_for_status()?;
         let (response, token) = tokio::join!(
-            reqwest::Client::new()
-                .get(url)
-                .header("X-Smoke-Auth", std::env::var("RKVM_SMOKE_AUTH")?)
-                .send(),
+            browser.get(callback.headers()["location"].to_str()?).send(),
             receiver.wait_for_token(Duration::from_secs(10))
         );
         response?.error_for_status()?;

@@ -1,0 +1,14 @@
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+}
+
+platform.anchras.com {
+	tls internal
+	@account path /account/.well-known/openid-configuration /account/jwks.json /account/token
+	handle @account {
+		reverse_proxy repo-ingress-1:8080
+	}
+	respond 404
+}

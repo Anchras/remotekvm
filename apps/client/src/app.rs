@@ -113,7 +113,7 @@ impl App {
         };
 
         // Auto-resume if a session token is already stored in the OS keychain.
-        if let Ok(Some(token)) = TokenStore::load_token() {
+        if let Ok(Some(token)) = TokenStore::load_token(&app.server_url) {
             app.auth_token = Some(token.clone());
             app.auth_rx = Some(app.spawn_fetch(token));
             app.state = AppState::Authenticating;
@@ -196,7 +196,7 @@ impl App {
                 machines,
             }) => {
                 // Persist the token for next launch; non-fatal if it fails.
-                if let Err(e) = TokenStore::save_token(&token) {
+                if let Err(e) = TokenStore::save_token(&self.server_url, &token) {
                     tracing::warn!(error = %e, "failed to persist session token");
                 }
                 self.auth_token = Some(token);
@@ -261,7 +261,7 @@ impl App {
                 if ui
                     .add_sized(
                         [button_width, button_height],
-                        egui::Button::new("Continue with WorkOS"),
+                        egui::Button::new("Continue with Anchras"),
                     )
                     .clicked()
                 {
@@ -430,8 +430,19 @@ impl App {
     fn start_auth(&mut self) {
         self.error_message = None;
 
+        let config =
+            match crate::config::Config::for_server(&self.server_url, self.use_deep_link_auth) {
+                Ok(config) => config,
+                Err(error) => {
+                    self.error_message = Some(error.to_string());
+                    return;
+                }
+            };
+        self.server_url = config.server_url;
+        self.api_url = config.api_url;
+        self.ws_url = config.ws_url;
         let flow = AuthFlow::new(&self.server_url);
-        if self.use_deep_link_auth {
+        if config.use_deep_link_auth {
             if let Err(e) = flow.open_browser(DEEP_LINK_AUTH_URI) {
                 self.error_message = Some(format!("could not open browser: {e}"));
                 return;

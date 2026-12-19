@@ -5,7 +5,7 @@
 // Stack: winit + wgpu + egui
 //
 // UI Flow:
-//   1. Login screen (WorkOS AuthKit via browser)
+//   1. Login screen (Anchras via browser)
 //   2. Dashboard (list of machines with online status)
 //   3. Connection view (video stream + input capture)
 

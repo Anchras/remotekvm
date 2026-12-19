@@ -405,7 +405,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.heading("RemoteKVM");
                 ui.label("Sign in to access your remote machines");
-                let _ = ui.button("Continue with WorkOS");
+                let _ = ui.button("Continue with Anchras");
             });
         });
 

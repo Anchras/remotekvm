@@ -1,0 +1,74 @@
+name: anchras-remotekvm
+services:
+  db:
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    environment:
+      POSTGRES_USER: remotekvm
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    networks: [database]
+    volumes: [database:/var/lib/postgresql/data]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "remotekvm"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Only the account proxy joins the Platform network. Share its public
+  # trust root with the server, keeping private keys on the proxy volume.
+  account-link:
+    image: caddy:2.11.4-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648
+    restart: unless-stopped
+    networks:
+      platform: {}
+      app:
+        aliases: [platform.anchras.com]
+    volumes:
+      - ./account.caddy:/etc/caddy/Caddyfile:ro
+      - pki:/data
+      - trust:/trust
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          root=/data/caddy/pki/authorities/local/root.crt
+          cmp -s "$$root" /trust/ca.crt ||
+            (cp "$$root" /trust/new.crt && chmod 644 /trust/new.crt && mv /trust/new.crt /trust/ca.crt)
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  server:
+    image: remotekvm-server:${RELEASE:?set RELEASE}
+    restart: unless-stopped
+    depends_on:
+      db: {condition: service_healthy}
+      account-link: {condition: service_healthy}
+    ports: ["127.0.0.1:8490:8080"]
+    networks: [app, database]
+    volumes: [trust:/trust:ro]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      RUST_LOG: info
+      SSL_CERT_FILE: /trust/ca.crt
+      DATABASE_URL: postgres://remotekvm:${DB_PASSWORD:?set DB_PASSWORD}@db:5432/remotekvm?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
+      PUBLIC_BASE_URL: https://remotekvm.anchras.com
+      AUTH_PROVIDER: anchras
+      ANCHRAS_ISSUER: https://platform.anchras.com/account
+      ANCHRAS_CLIENT_ID: ${ANCHRAS_CLIENT_ID:?set ANCHRAS_CLIENT_ID}
+      ANCHRAS_CLIENT_SECRET: ${ANCHRAS_CLIENT_SECRET:?set ANCHRAS_CLIENT_SECRET}
+
+networks:
+  platform:
+    external: true
+    name: repo_default
+  database:
+    internal: true
+  app: {}
+volumes:
+  database: {}
+  pki: {}
+  trust: {}

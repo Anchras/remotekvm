@@ -9,14 +9,14 @@ pub const DEEP_LINK_AUTH_URI: &str = "remotekvm://auth";
 const KEYRING_SERVICE: &str = "io.anchras.remotekvm";
 const KEYRING_USER: &str = "session-jwt";
 
-/// WorkOS AuthKit authentication flow for a native desktop app.
+/// Anchras authentication flow for a native desktop app.
 ///
 /// The native app cannot receive a server-side redirect directly, so we use the
 /// "loopback redirect" pattern (the same one the gcloud / GitHub CLIs use):
 ///
 /// 1. Bind a [`LoopbackReceiver`] on `127.0.0.1:<ephemeral>`.
 /// 2. Open the system browser to the server's login endpoint, passing the
-///    loopback `redirect_uri`. The server runs the WorkOS AuthKit exchange and,
+///    loopback `redirect_uri`. The server runs the Anchras exchange and,
 ///    once it has minted our JWT, redirects the browser back to
 ///    `http://127.0.0.1:<port>/callback?token=<jwt>`.
 /// 3. The receiver captures that one request and extracts the token.
@@ -43,7 +43,7 @@ impl AuthFlow {
     /// Open the system browser at the login URL.
     pub fn open_browser(&self, redirect_uri: &str) -> Result<()> {
         let url = self.login_url(redirect_uri);
-        tracing::info!(%url, "opening browser for WorkOS AuthKit login");
+        tracing::info!(%url, "opening browser for Anchras login");
         open::that(&url).context("failed to open system browser")?;
         Ok(())
     }
@@ -121,7 +121,7 @@ async fn handle_callback(mut stream: TcpStream) -> Result<String> {
     let path = request_line
         .split_whitespace()
         .nth(1)
-        .ok_or_else(|| anyhow!("malformed request line: {request_line:?}"))?;
+        .ok_or_else(|| anyhow!("malformed callback request"))?;
 
     let result = extract_token(path);
 
@@ -129,15 +129,15 @@ async fn handle_callback(mut stream: TcpStream) -> Result<String> {
     let (status, body) = match &result {
         Ok(_) => (
             "200 OK",
-            "<html><body><h2>RemoteKVM</h2><p>Login complete. You can close this window.</p></body></html>",
+            "<html><body><script>history.replaceState(null,'','/callback')</script><h2>RemoteKVM</h2><p>Login complete. You can close this window.</p></body></html>",
         ),
         Err(_) => (
             "400 Bad Request",
-            "<html><body><h2>RemoteKVM</h2><p>Login failed. Please return to the app and try again.</p></body></html>",
+            "<html><body><script>history.replaceState(null,'','/callback')</script><h2>RemoteKVM</h2><p>Login failed. Please return to the app and try again.</p></body></html>",
         ),
     };
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes()).await;
@@ -243,16 +243,21 @@ impl TokenStore {
     }
 
     /// Save the JWT to secure storage.
-    pub fn save_token(token: &str) -> Result<()> {
+    pub fn save_token(server: &str, token: &str) -> Result<()> {
         Self::entry()?
-            .set_password(token)
+            .set_password(&serde_json::to_string(&(server, token))?)
             .context("failed to store session token")
     }
 
     /// Load the JWT from secure storage, returning `None` if none is stored.
-    pub fn load_token() -> Result<Option<String>> {
+    pub fn load_token(server: &str) -> Result<Option<String>> {
         match Self::entry()?.get_password() {
-            Ok(token) => Ok(Some(token)),
+            // Never send a cached session to another server. Old unscoped
+            // entries require a new login.
+            Ok(stored) => Ok(serde_json::from_str::<(String, String)>(&stored)
+                .ok()
+                .filter(|(origin, _)| origin == server)
+                .map(|(_, token)| token)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(anyhow!("failed to read session token: {e}")),
         }
@@ -380,14 +385,17 @@ mod tests {
             keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
         });
 
-        TokenStore::save_token("jwt-123").unwrap();
+        TokenStore::save_token("https://a.example", "jwt-123").unwrap();
+        assert_eq!(TokenStore::load_token("https://b.example").unwrap(), None);
         assert_eq!(
-            TokenStore::load_token().unwrap().as_deref(),
+            TokenStore::load_token("https://a.example")
+                .unwrap()
+                .as_deref(),
             Some("jwt-123")
         );
         TokenStore::delete_token().unwrap();
         // Mock store returns NoEntry after deletion -> None.
-        assert_eq!(TokenStore::load_token().unwrap(), None);
+        assert_eq!(TokenStore::load_token("https://a.example").unwrap(), None);
         // Deleting again is a no-op, not an error.
         TokenStore::delete_token().unwrap();
     }

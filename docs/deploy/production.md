@@ -1,167 +1,110 @@
-# RemoteKVM Production Deployment
+# RemoteKVM on Anchras
 
-The production path for the server is Fly.io with managed Postgres and managed
-Redis. Fly terminates TLS at the edge, preserves WebSocket upgrades, performs
-health checks against `/health`, and streams application logs without adding a
-separate reverse proxy tier.
+[remotekvm.anchras.com](https://remotekvm.anchras.com/health) runs on
+`anchras-prod` as a separate Docker Compose project alongside Anchras
+Workspaces. The public Caddy listener forwards HTTPS and WebSocket upgrades to
+`127.0.0.1:8490`. PostgreSQL 17 has its own persistent volume and no published
+port. One replica owns the WebSockets and pending sign-ins in memory. Restarting
+it interrupts active connections and discards pending logins.
 
-## Topology
+## Account registration
 
-- Fly app: `remotekvm-server`, configured by `fly.toml`.
-- Runtime image: `apps/server/Dockerfile`.
-- TLS/reverse proxy: Fly HTTP service with `force_https = true`.
-- Server port: `PORT=8080`.
-- Health check: `GET /health` every 30 seconds.
-- Database: Fly Postgres, exposed to the app as `DATABASE_URL`.
-- Redis: Upstash Redis or a Fly Redis-compatible service, exposed as `REDIS_URL`.
-- Logs: `tracing_subscriber` stdout/stderr, collected by `fly logs`.
-
-The `/agent` and `/client` WebSocket routes are long-lived. Keep
-`auto_stop_machines = false` and at least one machine running so connected
-agents are not evicted during idle periods. Horizontal scale is possible, but
-the current relay keeps WebSocket sender channels in process. Use one machine or
-sticky routing until cross-instance relay/pub-sub is added.
-
-## First Deploy
+Use a platform operator signed in by passkey. Check the active profile and
+the existing registration before changing it.
 
 ```sh
-fly launch --no-deploy --copy-config
-fly postgres create --name remotekvm-postgres --region iad
-fly postgres attach --app remotekvm-server remotekvm-postgres
-fly secrets set \
-  JWT_SECRET="$(openssl rand -base64 48)" \
-  WORKOS_API_KEY="sk_live_..." \
-  WORKOS_CLIENT_ID="client_..." \
-  STRIPE_SECRET_KEY="sk_live_..." \
-  STRIPE_WEBHOOK_SECRET="whsec_..." \
-  STRIPE_PRICE_ID="price_..." \
-  REDIS_URL="rediss://default:...@...:6379" \
-  SIGNALING_INSTANCE_ID="fly-primary"
-fly deploy
+export ANCHRAS_PROFILE=remotekvm-prod
+anchras whoami -o json
+anchras admin sign-in-clients list
 ```
 
-Set `PUBLIC_BASE_URL` in `fly.toml` to the final domain before configuring
-WorkOS. If using a custom domain:
+The product name is `RemoteKVM`, its audience is `remotekvm-api` and its only
+redirect URI is `https://remotekvm.anchras.com/auth/anchras/callback`.
+Never create a second registration for an upgrade. Capture the one-time output
+of a registration or secret rotation directly in Vaultwarden.
+
+The [account proxy](../../deploy/anchras/account.caddy) connects to Anchras
+Platform through its internal ingress and serves only discovery, public keys
+and token exchange. It preserves the production issuer and hostname. The
+server trusts the proxy's public CA through a read-only volume. The browser
+uses the public Anchras authorization page.
+
+## Build and update
+
+Use a clean checkout of the intended revision. The following build sends only
+tracked server inputs to the production Docker builder. The image tag is the
+first 16 characters of the Git tree ID.
 
 ```sh
-fly certs add api.remotekvm.example
-fly secrets set PUBLIC_BASE_URL="https://api.remotekvm.example"
+set -eo pipefail
+release=$(git rev-parse --short=16 'HEAD^{tree}')
+git archive HEAD .dockerignore Cargo.toml Cargo.lock \
+  apps/agent/Cargo.toml apps/client/Cargo.toml apps/server/Cargo.toml \
+  apps/server/Dockerfile apps/server/migrations apps/server/src crates | \
+  ssh -o StrictHostKeyChecking=yes deploy@anchras-prod \
+  "docker build -t remotekvm-server:$release -f apps/server/Dockerfile -"
 ```
 
-WorkOS must redirect to:
+The host directory `/etc/anchras-remotekvm` contains the files from
+[deploy/anchras](../../deploy/anchras) and a root-owned, mode 0600
+`release.env`. Keep that file out of Git and Docker build contexts.
+Use the Vaultwarden items below with the prefix `anchras-prod: RemoteKVM `.
+Stream secrets over SSH stdin. Never print expanded Compose configuration.
 
-```text
-https://<PUBLIC_BASE_URL_HOST>/auth/workos/callback
-```
+| Setting | Source |
+|---|---|
+| `RELEASE` | Immutable local image tag |
+| `DB_PASSWORD` | `db-password` password, generated as hex for the database URI |
+| `JWT_SECRET` | `jwt-secret` password |
+| `ANCHRAS_CLIENT_ID` | `client-secret` username |
+| `ANCHRAS_CLIENT_SECRET` | `client-secret` password |
 
-Stripe webhooks must target:
-
-```text
-https://<PUBLIC_BASE_URL_HOST>/webhooks/stripe
-```
-
-## Migrations
-
-The server runs embedded sqlx migrations at startup. For manual verification or
-emergency runs:
+Back up PostgreSQL before an upgrade and verify the backup can be restored.
+Record the previous release, update only `RELEASE` in the protected file and
+apply any reviewed Compose changes. On the host, run as root
 
 ```sh
-fly ssh console -C "remotekvm-server --help"
-fly proxy 15432:5432 -a <postgres-app-name>
-DATABASE_URL=postgres://...@127.0.0.1:15432/... sqlx migrate run --source apps/server/migrations
+cd /etc/anchras-remotekvm
+docker compose --env-file release.env config -q
+docker compose --env-file release.env up -d --wait
+curl -fsS http://127.0.0.1:8490/health
 ```
 
-The normal deploy path is `fly deploy`; startup applies migrations before the
-HTTP listener is bound.
+Restore the previous image tag and run the same commands to roll back if
+the schema remains compatible. Keep the database volume in place. Changing
+the PostgreSQL initialization password in the file alone does not rotate
+the existing database role.
 
-## Environment And Secrets
+## Public route
 
-Use `apps/server/.env.example` as the complete local template. In production,
-store secrets with `fly secrets set`; do not bake them into images.
+The DNS A and AAAA records point directly to the Anchras production host.
+The HTTPS front imports `remotekvm.caddy` from its mounted
+`/etc/caddy/sites.d` directory. Only change that fragment when the route
+changes. Validate the complete Caddy configuration before a graceful reload.
+Keep URLs with query strings out of logs because they can contain credentials.
 
-Required production values:
+## Verify
 
-- `DATABASE_URL`
-- `JWT_SECRET`, at least 32 bytes
-- `WORKOS_API_KEY`
-- `WORKOS_CLIENT_ID`
-- `PUBLIC_BASE_URL`
-- `STRIPE_SECRET_KEY`
-- `STRIPE_WEBHOOK_SECRET`
-- `STRIPE_PRICE_ID`
+1. Check public `GET /health` for HTTP 200 and `dependencies.database = ok`.
+   Confirm unauthenticated `GET /api/me` returns 401.
+2. Run `node scripts/hosted-smoke.mjs` with Node 22 or newer and complete
+   Anchras sign-in in the browser on the same machine. The script checks
+   the authenticated profile, creates one temporary machine, relays two
+   simulated offers and answers over WSS, checks session teardown and removes
+   the machine. It does not access a desktop or save the session locally.
+3. For real media, register an agent with its own registration token and
+   `--server-url wss://remotekvm.anchras.com/agent`. The client defaults to
+   the production origin. Use **Continue with Anchras** to open the dashboard.
+   For an isolated local exercise see [STATUS.md](../../STATUS.md).
 
-Recommended production values:
+## Identity and session scope
 
-- `REDIS_URL`
-- `SIGNALING_INSTANCE_ID`
-- `SIGNALING_TTL_SECONDS=90`
-- `RUST_LOG=info,remotekvm_server=info,tower_http=info`
+RemoteKVM checks issuer, audience, signature, nonce and verified email.
+It keys accounts by Anchras subject. The historical `workos_user_id` field
+contains `anchras:<subject>`. Existing accounts with the same email require
+explicit migration. Permissions come from RemoteKVM memberships and invites.
+Anchras administrator roles do not confer RemoteKVM privileges.
 
-## Monitoring And Logging
-
-Baseline checks:
-
-```sh
-fly status
-fly checks list
-fly logs
-curl -fsS https://remotekvm-server.fly.dev/health
-```
-
-Alert on:
-
-- `/health` failures or repeated restarts.
-- Postgres connection saturation.
-- 5xx spikes on REST routes.
-- WebSocket disconnect churn on `/agent`.
-- Redis connection errors when multi-instance metadata is enabled.
-
-Application logs are structured enough for Fly log drains. Add a Fly log shipper
-or drain to the team logging system when retention beyond Fly's live logs is
-needed.
-
-## Runbook
-
-Deploy:
-
-```sh
-cargo test -p remotekvm-server --lib
-cargo test -p remotekvm-server --test integration --no-run
-fly deploy
-fly checks list
-```
-
-Rollback:
-
-```sh
-fly releases
-fly deploy --image registry.fly.io/remotekvm-server:<previous-version>
-```
-
-Restart the app:
-
-```sh
-fly apps restart remotekvm-server
-```
-
-Rotate secrets:
-
-```sh
-fly secrets set JWT_SECRET="$(openssl rand -base64 48)"
-fly deploy
-```
-
-For `JWT_SECRET`, expect existing client sessions to be invalidated after the
-new machines start.
-
-Investigate a failed health check:
-
-```sh
-fly logs
-fly ssh console
-curl -v http://127.0.0.1:8080/health
-```
-
-If the server fails before binding, check missing secrets and database
-connectivity first. `Config::from_env` rejects empty WorkOS credentials, short
-JWT secrets, and zero `SIGNALING_TTL_SECONDS`.
+A local session lasts up to 15 minutes. Sign in again after expiry. The server
+does not retain Anchras refresh tokens. Only the configured provider callback
+is active. Existing WorkOS installations can set `AUTH_PROVIDER=workos`.

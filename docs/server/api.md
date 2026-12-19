@@ -2,13 +2,10 @@
 
 ## Authentication
 
-All API requests (except the WorkOS callback) require a Bearer JWT token in the `Authorization` header:
-
-```
-Authorization: Bearer <jwt_token>
-```
-
-The JWT is issued by our server after successful WorkOS AuthKit authentication.
+Requests under `/api` require a RemoteKVM session in the
+`Authorization: Bearer <jwt_token>` header. The server issues the token after
+browser sign-in. Health and login endpoints are public. The agent WebSocket
+uses a machine registration token and the client WebSocket uses the session JWT.
 
 ## Endpoints
 
@@ -22,65 +19,43 @@ Returns server health status.
 ```json
 {
   "status": "ok",
-  "version": "0.1.0",
+  "version": "0.0.1",
+  "dependencies": {"database": "ok"},
   "timestamp": "2026-05-16T12:00:00Z"
 }
 ```
 
-### Authentication (WorkOS AuthKit)
+### Anchras sign-in
 
-The client initiates login by opening WorkOS AuthKit in a browser:
+#### `GET /auth/login?redirect_uri=<encoded-loopback-url>`
 
-```
-https://auth.workos.com/authenticate?client_id=<workos_client_id>&redirect_uri=<our_callback>&response_type=code&...`
-```
+The native client opens a listener on an ephemeral port and supplies
+`http://127.0.0.1:<port>/callback` as the URL-encoded redirect. The server
+sets a short-lived HttpOnly cookie and redirects the browser to Anchras
+with a PKCE challenge, state and nonce. Invalid callbacks receive HTTP 400.
 
-After authentication, WorkOS redirects to our callback endpoint.
+#### `GET /auth/anchras/callback?code=...&state=...&iss=...`
 
-#### `GET /auth/workos/callback?code=...`
+The server checks the browser cookie, single-use state and issuer, exchanges
+the authorization code, and verifies the signed identity. On success it
+redirects to the loopback listener with a RemoteKVM session in the `token`
+query parameter. Cancellation returns `error=access_denied`. Invalid or replayed
+credentials receive HTTP 401. Never log the callback URL.
 
-WorkOS AuthKit callback endpoint. Exchanges code for profile via WorkOS API, creates/updates user and organizations, issues JWT session.
-
-**Response:**
-```json
-{
-  "token": "<jwt_token>",
-  "user": {
-    "id": "uuid",
-    "workos_user_id": "user_xxxxxxxx",
-    "email": "user@example.com",
-    "first_name": "User",
-    "last_name": "Name",
-    "avatar_url": "https://...",
-    "organizations": [
-      {
-        "id": "uuid",
-        "workos_org_id": "org_xxxxxxxx",
-        "name": "Acme Corp",
-        "slug": "acme-corp",
-        "role": "member"
-      }
-    ]
-  }
-}
-```
-
-**Error Responses:**
-- `400` — Missing or invalid code
-- `401` — WorkOS code exchange failed
-- `500` — Internal error during profile sync
+The hosted service uses Anchras. Only legacy servers configured for WorkOS
+mount `/auth/workos/callback`.
 
 ### User
 
 #### `GET /api/me`
 
-Returns the current authenticated user with WorkOS organizations.
+Returns the current user and their RemoteKVM organization memberships.
 
 **Response:**
 ```json
 {
   "id": "uuid",
-  "workos_user_id": "user_xxxxxxxx",
+  "workos_user_id": "anchras:<subject-uuid>",
   "email": "user@example.com",
   "first_name": "User",
   "last_name": "Name",
@@ -174,11 +149,11 @@ Delete a machine registration.
 
 ### Organizations
 
-**Note:** Organization CRUD is managed by WorkOS. Our server mirrors the data.
+RemoteKVM maintains its own memberships and invitations.
 
 #### `GET /api/organizations`
 
-List organizations the user is a member of (from our DB mirror of WorkOS).
+List organizations the user is a member of.
 
 **Response:**
 ```json
