@@ -16,10 +16,18 @@ use tracing::{error, info, warn};
 
 use crate::auth::validate_token;
 use crate::config::Config;
+use crate::db::Database;
 use crate::error::ApiError;
 use crate::state::AppState;
 
 const WS_CHANNEL_SIZE: usize = 64;
+/// How long a relayed message may wait for room in the peer's queue.
+const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one WebSocket write may take before the connection is given up.
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(30);
+/// Pings that may go unanswered before a connection counts as lost.
+const MISSED_PINGS: u32 = 3;
 const REDIS_KEY_PREFIX: &str = "remotekvm:signaling";
 
 /// A registered agent socket: its forward channel plus a unique connection id
@@ -36,6 +44,8 @@ pub struct SignalingState {
     /// Monotonic source of per-connection ids.
     next_conn_id: Arc<std::sync::atomic::AtomicU64>,
     instance_id: String,
+    /// How often each socket is pinged and agent presence is refreshed.
+    keepalive: Duration,
     redis: Option<RedisSignalingStore>,
 }
 
@@ -65,13 +75,20 @@ impl SignalingState {
             clients: Arc::new(RwLock::new(HashMap::new())),
             next_conn_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             instance_id: format!("local-{}", uuid::Uuid::new_v4()),
+            keepalive: DEFAULT_KEEPALIVE,
             redis: None,
         }
+    }
+
+    pub fn with_keepalive(mut self, period: Duration) -> Self {
+        self.keepalive = period;
+        self
     }
 
     pub async fn from_config(config: &Config) -> anyhow::Result<Self> {
         let mut state = Self {
             instance_id: config.signaling_instance_id.clone(),
+            keepalive: Duration::from_secs((config.signaling_ttl_seconds / 3).max(10)),
             ..Self::new()
         };
 
@@ -97,6 +114,42 @@ impl SignalingState {
         }
 
         Ok(state)
+    }
+
+    /// Close out connections recorded by a previous run of this server.
+    ///
+    /// Sockets do not survive a restart, but their rows do. Without this, a
+    /// machine stays listed as online and its open sessions keep accruing usage.
+    /// With Redis other instances may own live connections, so leave them be.
+    pub async fn clear_stale_connections(&self, db: &Database) -> anyhow::Result<()> {
+        if self.redis.is_some() {
+            return Ok(());
+        }
+        let machines = sqlx::query("UPDATE machines SET online = false WHERE online")
+            .execute(db.pool())
+            .await?
+            .rows_affected();
+        let sessions = sqlx::query(
+            r#"
+            UPDATE sessions
+            SET status = 'ended',
+                ended_at = COALESCE(
+                    ended_at,
+                    CASE WHEN status = 'pending' THEN started_at ELSE NOW() END
+                )
+            WHERE status <> 'ended'
+            "#,
+        )
+        .execute(db.pool())
+        .await?
+        .rows_affected();
+        if machines + sessions > 0 {
+            info!(
+                machines,
+                sessions, "cleared connections left by a previous run"
+            );
+        }
+        Ok(())
     }
 
     fn next_conn_id(&self) -> u64 {
@@ -133,13 +186,13 @@ impl SignalingState {
     /// Push a message to a connected agent.
     ///
     /// Returns `false` if no agent is connected for `machine_id` or its forward
-    /// channel is closed/full.
+    /// channel is closed or stays full.
     pub async fn notify_agent(&self, machine_id: &str, msg: SignalingMessage) -> bool {
-        let agents = self.agents.read().await;
-        match agents.get(machine_id) {
-            Some((_, tx)) => tx.send(msg).await.is_ok(),
-            None => false,
-        }
+        let tx = {
+            let agents = self.agents.read().await;
+            agents.get(machine_id).map(|(_, tx)| tx.clone())
+        };
+        relay(tx, msg).await
     }
 
     async fn register_agent(
@@ -252,11 +305,8 @@ impl SignalingState {
     }
 
     async fn send_to_client(&self, session_id: &str, msg: SignalingMessage) -> bool {
-        let clients = self.clients.read().await;
-        match clients.get(session_id) {
-            Some(tx) => tx.send(msg).await.is_ok(),
-            None => false,
-        }
+        let tx = self.clients.read().await.get(session_id).cloned();
+        relay(tx, msg).await
     }
 
     async fn redis_agent_presence(&self, machine_id: &str) -> Option<AgentPresence> {
@@ -269,6 +319,54 @@ impl SignalingState {
             }
         }
     }
+}
+
+/// Queue `msg` for a peer. Takes an owned sender so callers release the routing
+/// table before waiting for room in one peer's queue.
+async fn relay(
+    tx: Option<tokio::sync::mpsc::Sender<SignalingMessage>>,
+    msg: SignalingMessage,
+) -> bool {
+    match tx {
+        Some(tx) => tx.send_timeout(msg, RELAY_TIMEOUT).await.is_ok(),
+        None => false,
+    }
+}
+
+/// Pings a socket and notices when the peer stops answering. A connection that
+/// drops without a close frame (sleep, network change) otherwise looks alive.
+struct Keepalive {
+    ticks: tokio::time::Interval,
+    last_seen: tokio::time::Instant,
+}
+
+impl Keepalive {
+    fn new(period: Duration) -> Self {
+        let now = tokio::time::Instant::now();
+        let mut ticks = tokio::time::interval_at(now + period, period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            ticks,
+            last_seen: now,
+        }
+    }
+
+    /// Any inbound frame, including the pong to our ping, proves the peer lives.
+    fn seen(&mut self) {
+        self.last_seen = tokio::time::Instant::now();
+    }
+
+    /// Wait for the next ping. Returns `false` once the peer has been silent
+    /// for [`MISSED_PINGS`] periods.
+    async fn tick(&mut self) -> bool {
+        self.ticks.tick().await;
+        self.last_seen.elapsed() <= self.ticks.period() * MISSED_PINGS
+    }
+}
+
+async fn send_frame(socket: &mut WebSocket, frame: Message) -> anyhow::Result<()> {
+    tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(frame)).await??;
+    Ok(())
 }
 
 impl RedisSignalingStore {
@@ -506,18 +604,24 @@ async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machin
         .signaling
         .register_agent(&machine_id.to_string(), conn_id, tx)
         .await;
-    let mut presence_refresh = tokio::time::interval(Duration::from_secs(
-        state.config.signaling_ttl_seconds.saturating_div(3).max(10),
-    ));
-    presence_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut keepalive = Keepalive::new(state.signaling.keepalive);
 
     // Main loop: read from socket and from the forward channel
     loop {
         tokio::select! {
-            _ = presence_refresh.tick() => {
+            alive = keepalive.tick() => {
+                if !alive {
+                    warn!(machine_id = %machine_id, "agent stopped answering pings");
+                    break;
+                }
                 state.signaling.refresh_agent(&machine_id.to_string(), conn_id).await;
+                if let Err(e) = send_frame(&mut socket, Message::Ping(Vec::new())).await {
+                    warn!(error = %e, "failed to ping agent");
+                    break;
+                }
             }
             msg = socket.recv() => {
+                keepalive.seen();
                 match msg {
                     Some(Ok(Message::Text(text))) => {
                         if let Err(e) = handle_agent_message(&text, &machine_id.to_string(), conn_id, &state).await {
@@ -545,7 +649,7 @@ async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machin
                                 continue;
                             }
                         };
-                        if let Err(e) = socket.send(Message::Text(json)).await {
+                        if let Err(e) = send_frame(&mut socket, Message::Text(json)).await {
                             error!(error = %e, "failed to send to agent");
                             break;
                         }
@@ -696,11 +800,23 @@ async fn handle_client_socket(mut socket: WebSocket, state: Arc<AppState>, user_
 
     // Track which sessions this client owns for cleanup
     let mut owned_sessions: Vec<String> = Vec::new();
+    let mut keepalive = Keepalive::new(state.signaling.keepalive);
 
     // Main loop
     loop {
         tokio::select! {
+            alive = keepalive.tick() => {
+                if !alive {
+                    warn!(user_id = %user_id, "client stopped answering pings");
+                    break;
+                }
+                if let Err(e) = send_frame(&mut socket, Message::Ping(Vec::new())).await {
+                    warn!(error = %e, "failed to ping client");
+                    break;
+                }
+            }
             msg = socket.recv() => {
+                keepalive.seen();
                 match msg {
                     Some(Ok(Message::Text(text))) => {
                         if let Err(e) = handle_client_message(
@@ -730,7 +846,7 @@ async fn handle_client_socket(mut socket: WebSocket, state: Arc<AppState>, user_
                                 continue;
                             }
                         };
-                        if let Err(e) = socket.send(Message::Text(json)).await {
+                        if let Err(e) = send_frame(&mut socket, Message::Text(json)).await {
                             error!(error = %e, "failed to send to client");
                             break;
                         }
@@ -969,4 +1085,42 @@ async fn end_machine_sessions(state: &AppState, machine_id: uuid::Uuid) -> anyho
     .execute(state.db.pool())
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_full_queue_does_not_hold_up_other_machines() {
+        let signaling = SignalingState::new();
+        let (tx, _unread) = tokio::sync::mpsc::channel(1);
+        signaling.register_agent("busy", 1, tx).await;
+        assert!(
+            signaling
+                .notify_agent("busy", SignalingMessage::Heartbeat)
+                .await
+        );
+
+        // The queue is full now, so this send waits.
+        let waiting = tokio::spawn({
+            let signaling = signaling.clone();
+            async move {
+                signaling
+                    .notify_agent("busy", SignalingMessage::Heartbeat)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            signaling.register_agent("other", 2, tx).await;
+            assert!(signaling.is_agent_online("other").await);
+        })
+        .await
+        .expect("another machine must be able to register meanwhile");
+        waiting.abort();
+    }
 }

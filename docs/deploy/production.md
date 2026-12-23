@@ -7,7 +7,9 @@ in the Anchras organization's default project. Its
 runs the coordination server and PostgreSQL 17 together on `z8-pve`.
 Anchras manages both containers, their private network, secret bindings and a
 retained 5 GiB volume for PostgreSQL. There is one server replica. Restarts
-interrupt active connections and discard pending sign-ins.
+interrupt active connections and discard pending sign-ins. On startup the
+server marks machines offline and ends sessions left open by the previous run,
+unless Redis is configured for several instances.
 
 The existing Anchras HTTPS front proxies the public hostname to the server's
 private tailnet service over the encrypted network. PostgreSQL has no public

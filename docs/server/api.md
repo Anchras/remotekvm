@@ -239,6 +239,11 @@ WorkOS webhooks for live sync of user/org changes.
 
 ## WebSocket Protocol
 
+The server sends a WebSocket ping on both endpoints every third of
+`SIGNALING_TTL_SECONDS` (at least every 10 seconds). It closes a connection that
+has sent nothing, including pongs, for three intervals. Clients must keep reading
+the socket so that their WebSocket library can answer.
+
 ### Agent Connection
 
 **URL:** `wss://server/agent`

@@ -103,7 +103,7 @@ pub async fn usage(
     let personal = sqlx::query_as::<_, UsageRow>(
         r#"
         SELECT
-            COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(s.ended_at, NOW()) - s.started_at)))::BIGINT, 0) AS connection_seconds,
+            COALESCE(SUM(EXTRACT(EPOCH FROM (CASE WHEN s.status = 'pending' THEN s.started_at ELSE COALESCE(s.ended_at, NOW()) END - s.started_at)))::BIGINT, 0) AS connection_seconds,
             COALESCE(SUM(s.bytes_sent), 0)::BIGINT AS bytes_sent,
             COALESCE(SUM(s.bytes_received), 0)::BIGINT AS bytes_received
         FROM sessions s
@@ -124,7 +124,7 @@ pub async fn usage(
             o.name AS organization_name,
             o.plan,
             o.seat_count,
-            COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(s.ended_at, NOW()) - s.started_at)))::BIGINT, 0) AS connection_seconds,
+            COALESCE(SUM(EXTRACT(EPOCH FROM (CASE WHEN s.status = 'pending' THEN s.started_at ELSE COALESCE(s.ended_at, NOW()) END - s.started_at)))::BIGINT, 0) AS connection_seconds,
             COALESCE(SUM(s.bytes_sent), 0)::BIGINT AS bytes_sent,
             COALESCE(SUM(s.bytes_received), 0)::BIGINT AS bytes_received
         FROM organizations o

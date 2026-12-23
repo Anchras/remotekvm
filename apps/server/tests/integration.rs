@@ -1651,6 +1651,157 @@ async fn free_plan_usage_quota_blocks_new_sessions(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn unanswered_sessions_do_not_use_up_the_quota(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let srv = spawn(build_state(pool.clone(), "http://unused".into())).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Quota-Box").await;
+    let (agent, _) = tokio_tungstenite::connect_async(srv.ws_url(&format!("/agent?token={token}")))
+        .await
+        .unwrap();
+
+    // The client asked to connect and gave up before opening its socket.
+    sqlx::query(
+        r#"
+        INSERT INTO sessions (user_id, machine_id, started_at, status)
+        VALUES ($1, $2, date_trunc('month', NOW()), 'pending')
+        "#,
+    )
+    .bind(user)
+    .bind(Uuid::parse_str(&machine_id).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let usage: Value = srv
+        .http
+        .get(srv.url("/api/billing/usage"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(usage["personal"]["connection_seconds"], 0);
+
+    let resp = srv
+        .http
+        .post(srv.url(&format!("/api/machines/{machine_id}/connect")))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    drop(agent);
+    wait_for_disconnects(&pool).await;
+}
+
+#[sqlx::test]
+async fn startup_closes_connections_left_by_a_previous_run(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let machine: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO machines (user_id, name, hostname, platform, registration_token_hash, online)
+        VALUES ($1, 'Box', 'box', 'macos', 'hash', true)
+        RETURNING id
+        "#,
+    )
+    .bind(user)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for (status, ended) in [("active", false), ("pending", false), ("ended", true)] {
+        sqlx::query(
+            r#"
+            INSERT INTO sessions (user_id, machine_id, started_at, ended_at, status)
+            VALUES ($1, $2, NOW() - INTERVAL '2 hours',
+                    CASE WHEN $4 THEN NOW() - INTERVAL '1 hour' END, $3)
+            "#,
+        )
+        .bind(user)
+        .bind(machine)
+        .bind(status)
+        .bind(ended)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let db = Database::from_pool(pool.clone());
+    SignalingState::new()
+        .clear_stale_connections(&db)
+        .await
+        .unwrap();
+
+    let online: bool = sqlx::query_scalar("SELECT online FROM machines WHERE id = $1")
+        .bind(machine)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!online);
+    // Never connected: 0. Ended earlier: untouched at 1 h. Cut off just now: 2 h.
+    let hours: Vec<i32> = sqlx::query_scalar(
+        r#"
+        SELECT ROUND(EXTRACT(EPOCH FROM ended_at - started_at) / 3600)::INT AS hours
+        FROM sessions WHERE status = 'ended' ORDER BY hours
+        "#,
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(hours, [0, 1, 2]);
+}
+
+#[sqlx::test]
+async fn silent_agents_go_offline_and_responsive_ones_stay(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let mut state = build_state(pool.clone(), "http://unused".into());
+    Arc::get_mut(&mut state).unwrap().signaling =
+        SignalingState::new().with_keepalive(Duration::from_millis(200));
+    let srv = spawn(state).await;
+    let (_, silent_token) = register_machine(&srv, &jwt, "Silent").await;
+    let (_, live_token) = register_machine(&srv, &jwt, "Live").await;
+
+    // Tungstenite answers pings only while the socket is being read, so an
+    // unread socket stands in for a peer that vanished without closing.
+    let (silent, _) =
+        tokio_tungstenite::connect_async(srv.ws_url(&format!("/agent?token={silent_token}")))
+            .await
+            .unwrap();
+    let (mut live, _) =
+        tokio_tungstenite::connect_async(srv.ws_url(&format!("/agent?token={live_token}")))
+            .await
+            .unwrap();
+    let reader = tokio::spawn(async move { while let Some(Ok(_)) = live.next().await {} });
+
+    let online = || async {
+        sqlx::query_scalar::<_, String>("SELECT name FROM machines WHERE online ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while online().await != ["Live"] {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the silent agent should be marked offline");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        online().await,
+        ["Live"],
+        "answered pings keep an agent online"
+    );
+
+    reader.abort();
+    drop(silent);
+    wait_for_disconnects(&pool).await;
+}
+
+#[sqlx::test]
 async fn stripe_webhook_verifies_signature_and_persists_customer(pool: PgPool) {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
