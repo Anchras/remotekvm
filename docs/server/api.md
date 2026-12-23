@@ -239,8 +239,9 @@ WorkOS webhooks for live sync of user/org changes.
 
 ## WebSocket Protocol
 
-The server sends a WebSocket ping on both endpoints every third of
-`SIGNALING_TTL_SECONDS` (at least every 10 seconds). It closes a connection that
+The server sends a WebSocket ping on both endpoints at an interval of one third
+of `SIGNALING_TTL_SECONDS`, but never less than 10 seconds. With the default TTL
+that is every 30 seconds. It closes a connection that
 has sent nothing, including pongs, for three intervals. Clients must keep reading
 the socket so that their WebSocket library can answer.
 

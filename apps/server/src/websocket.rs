@@ -46,6 +46,10 @@ pub struct SignalingState {
     instance_id: String,
     /// How often each socket is pinged and agent presence is refreshed.
     keepalive: Duration,
+    /// Held while an agent connects or is torn down, database writes included,
+    /// so that an old socket's cleanup cannot overwrite a reconnect. Relaying
+    /// never takes it.
+    agent_lifecycle: Arc<tokio::sync::Mutex<()>>,
     redis: Option<RedisSignalingStore>,
 }
 
@@ -76,6 +80,7 @@ impl SignalingState {
             next_conn_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             instance_id: format!("local-{}", uuid::Uuid::new_v4()),
             keepalive: DEFAULT_KEEPALIVE,
+            agent_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             redis: None,
         }
     }
@@ -585,6 +590,16 @@ pub async fn agent_ws_handler(
 async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machine_id: uuid::Uuid) {
     info!(machine_id = %machine_id, "agent websocket connected");
 
+    // Create a bounded channel for forwarding messages to this agent. The
+    // connection id lets cleanup distinguish "my socket" from a newer one that
+    // reconnected for the same machine while this one was tearing down.
+    let conn_id = state.signaling.next_conn_id();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<SignalingMessage>(WS_CHANNEL_SIZE);
+    let connecting = state.signaling.agent_lifecycle.lock().await;
+    state
+        .signaling
+        .register_agent(&machine_id.to_string(), conn_id, tx)
+        .await;
     // Mark machine as online
     if let Err(e) =
         sqlx::query("UPDATE machines SET online = true, last_seen = NOW() WHERE id = $1")
@@ -594,16 +609,7 @@ async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machin
     {
         error!(error = %e, "failed to mark machine as online");
     }
-
-    // Create a bounded channel for forwarding messages to this agent. The
-    // connection id lets cleanup distinguish "my socket" from a newer one that
-    // reconnected for the same machine while this one was tearing down.
-    let conn_id = state.signaling.next_conn_id();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<SignalingMessage>(WS_CHANNEL_SIZE);
-    state
-        .signaling
-        .register_agent(&machine_id.to_string(), conn_id, tx)
-        .await;
+    drop(connecting);
     let mut keepalive = Keepalive::new(state.signaling.keepalive);
 
     // Main loop: read from socket and from the forward channel
@@ -663,6 +669,7 @@ async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machin
     // Cleanup: only tear down the relay slot / mark offline if it's still *our*
     // connection. A newer socket may have reconnected for this machine while we
     // were shutting down; in that case leave its registration intact.
+    let tearing_down = state.signaling.agent_lifecycle.lock().await;
     let was_current = state
         .signaling
         .unregister_agent_if_current(&machine_id.to_string(), conn_id)
@@ -680,6 +687,7 @@ async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machin
             error!(error = %e, "failed to end machine sessions");
         }
     }
+    drop(tearing_down);
 
     info!(machine_id = %machine_id, superseded = !was_current, "agent disconnected");
 }
@@ -1059,11 +1067,16 @@ async fn record_session_usage(
     Ok(())
 }
 
+/// End a session. One that was never answered did not run, so it gets no length.
 async fn mark_session_ended(state: &AppState, session_id: &str) -> anyhow::Result<()> {
     sqlx::query(
         r#"
         UPDATE sessions
-        SET status = 'ended', ended_at = COALESCE(ended_at, NOW())
+        SET status = 'ended',
+            ended_at = COALESCE(
+                ended_at,
+                CASE WHEN status = 'pending' THEN started_at ELSE NOW() END
+            )
         WHERE id = $1 AND status <> 'ended'
         "#,
     )
@@ -1077,7 +1090,11 @@ async fn end_machine_sessions(state: &AppState, machine_id: uuid::Uuid) -> anyho
     sqlx::query(
         r#"
         UPDATE sessions
-        SET status = 'ended', ended_at = COALESCE(ended_at, NOW())
+        SET status = 'ended',
+            ended_at = COALESCE(
+                ended_at,
+                CASE WHEN status = 'pending' THEN started_at ELSE NOW() END
+            )
         WHERE machine_id = $1 AND status <> 'ended'
         "#,
     )

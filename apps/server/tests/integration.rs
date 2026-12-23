@@ -1697,6 +1697,161 @@ async fn unanswered_sessions_do_not_use_up_the_quota(pool: PgPool) {
     wait_for_disconnects(&pool).await;
 }
 
+/// Insert a session that started two hours ago and return its id.
+async fn insert_old_session(pool: &PgPool, user: Uuid, machine_id: &str, status: &str) -> Uuid {
+    sqlx::query_scalar(
+        r#"
+        INSERT INTO sessions (user_id, machine_id, started_at, status)
+        VALUES ($1, $2, NOW() - INTERVAL '2 hours', $3)
+        RETURNING id
+        "#,
+    )
+    .bind(user)
+    .bind(Uuid::parse_str(machine_id).unwrap())
+    .bind(status)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Wait for a session to end and return its length in whole hours.
+async fn ended_session_hours(pool: &PgPool, id: Uuid) -> i32 {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let hours: Option<i32> = sqlx::query_scalar(
+                r#"
+                SELECT ROUND(EXTRACT(EPOCH FROM ended_at - started_at) / 3600)::INT
+                FROM sessions WHERE id = $1 AND status = 'ended'
+                "#,
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some(hours) = hours {
+                return hours;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("session should end")
+}
+
+#[sqlx::test]
+async fn client_disconnect_gives_an_unanswered_session_no_length(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let srv = spawn(build_state(pool.clone(), "http://unused".into())).await;
+    let (machine_id, _) = register_machine(&srv, &jwt, "Box").await;
+    let unanswered = insert_old_session(&pool, user, &machine_id, "pending").await;
+    let answered = insert_old_session(&pool, user, &machine_id, "active").await;
+
+    let (mut client, _) =
+        tokio_tungstenite::connect_async(srv.ws_url(&format!("/client?token={jwt}")))
+            .await
+            .unwrap();
+    for id in [unanswered, answered] {
+        let request = SignalingMessage::ConnectRequest {
+            session_id: id.to_string(),
+            client_id: String::new(),
+            offer: "OFFER_SDP".to_string(),
+        };
+        client
+            .send(Message::Text(serde_json::to_string(&request).unwrap()))
+            .await
+            .unwrap();
+    }
+    client.close(None).await.unwrap();
+
+    assert_eq!(ended_session_hours(&pool, unanswered).await, 0);
+    assert_eq!(ended_session_hours(&pool, answered).await, 2);
+    wait_for_disconnects(&pool).await;
+}
+
+#[sqlx::test]
+async fn agent_disconnect_gives_an_unanswered_session_no_length(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let srv = spawn(build_state(pool.clone(), "http://unused".into())).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
+    let unanswered = insert_old_session(&pool, user, &machine_id, "pending").await;
+    let answered = insert_old_session(&pool, user, &machine_id, "active").await;
+
+    let (mut agent, _) =
+        tokio_tungstenite::connect_async(srv.ws_url(&format!("/agent?token={token}")))
+            .await
+            .unwrap();
+    agent.close(None).await.unwrap();
+
+    assert_eq!(ended_session_hours(&pool, unanswered).await, 0);
+    assert_eq!(ended_session_hours(&pool, answered).await, 2);
+    wait_for_disconnects(&pool).await;
+}
+
+#[sqlx::test]
+async fn agent_reconnecting_during_teardown_stays_online(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let srv = spawn(build_state(pool.clone(), "http://unused".into())).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
+    let agent_url = srv.ws_url(&format!("/agent?token={token}"));
+    // Hold up the old socket's "offline" write so the new one arrives first.
+    sqlx::raw_sql(
+        r#"
+        CREATE FUNCTION slow_offline() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF current_query() LIKE '%online = false%' THEN
+                PERFORM pg_sleep(1);
+            END IF;
+            RETURN NULL;
+        END $$;
+        CREATE TRIGGER slow_offline BEFORE UPDATE ON machines
+            FOR EACH STATEMENT EXECUTE FUNCTION slow_offline();
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let connect_status = || async {
+        srv.http
+            .post(srv.url(&format!("/api/machines/{machine_id}/connect")))
+            .bearer_auth(&jwt)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let wait_for = |status: u16| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while connect_status().await != status {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("connect never returned {status}"));
+    };
+
+    let (old, _) = tokio_tungstenite::connect_async(&agent_url).await.unwrap();
+    wait_for(200).await;
+    drop(old);
+    wait_for(400).await;
+    let (new, _) = tokio_tungstenite::connect_async(&agent_url).await.unwrap();
+    wait_for(200).await;
+
+    // Longer than the delayed write, so both sockets are done writing.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let online: bool = sqlx::query_scalar("SELECT online FROM machines")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(online, "a connected agent must not be shown as offline");
+    drop(new);
+    wait_for_disconnects(&pool).await;
+}
+
 #[sqlx::test]
 async fn startup_closes_connections_left_by_a_previous_run(pool: PgPool) {
     let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
