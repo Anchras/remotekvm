@@ -9,12 +9,16 @@
 //! path.
 
 use anyhow::{anyhow, Result};
+use egui::Color32;
 
 use crate::media::{DecodedVideoFrame, VideoPixelFormat};
 
 #[derive(Default)]
 pub struct VideoTexture {
     texture: Option<egui::TextureHandle>,
+    /// Pixels currently in `texture`. Holding the buffer keeps its address from
+    /// being reused, so comparing pointers is enough to spot a new frame.
+    uploaded: Option<bytes::Bytes>,
 }
 
 impl VideoTexture {
@@ -23,12 +27,17 @@ impl VideoTexture {
         ui: &mut egui::Ui,
         frame: &DecodedVideoFrame,
     ) -> Result<egui::Response> {
-        let image = decoded_frame_to_color_image(frame)?;
-        let options = egui::TextureOptions::LINEAR;
-        if let Some(texture) = &mut self.texture {
-            texture.set(image, options);
-        } else {
-            self.texture = Some(ui.ctx().load_texture("remote-video", image, options));
+        // The UI repaints at the display rate, usually more often than a new
+        // frame arrives. Convert and upload each decoded frame once.
+        if !self.is_uploaded(frame) {
+            let image = decoded_frame_to_color_image(frame)?;
+            let options = egui::TextureOptions::LINEAR;
+            if let Some(texture) = &mut self.texture {
+                texture.set(image, options);
+            } else {
+                self.texture = Some(ui.ctx().load_texture("remote-video", image, options));
+            }
+            self.uploaded = Some(frame.data.clone());
         }
 
         let texture = self
@@ -40,6 +49,12 @@ impl VideoTexture {
             ui.available_size(),
         );
         Ok(ui.add(egui::Image::new(texture).fit_to_exact_size(size)))
+    }
+
+    fn is_uploaded(&self, frame: &DecodedVideoFrame) -> bool {
+        self.uploaded.as_ref().is_some_and(|uploaded| {
+            uploaded.as_ptr() == frame.data.as_ptr() && uploaded.len() == frame.data.len()
+        })
     }
 }
 
@@ -53,15 +68,9 @@ fn fitted_video_size(video: egui::Vec2, available: egui::Vec2) -> egui::Vec2 {
     egui::vec2((video.x * scale).max(1.0), (video.y * scale).max(1.0))
 }
 
+/// Convert straight into egui's pixel type. Decoded video is always opaque, so
+/// the fourth byte of packed formats is ignored.
 fn decoded_frame_to_color_image(frame: &DecodedVideoFrame) -> Result<egui::ColorImage> {
-    let rgba = decoded_frame_to_rgba(frame)?;
-    Ok(egui::ColorImage::from_rgba_unmultiplied(
-        [frame.width as usize, frame.height as usize],
-        &rgba,
-    ))
-}
-
-fn decoded_frame_to_rgba(frame: &DecodedVideoFrame) -> Result<Vec<u8>> {
     let width = frame.width as usize;
     let height = frame.height as usize;
     if width == 0 || height == 0 {
@@ -70,37 +79,38 @@ fn decoded_frame_to_rgba(frame: &DecodedVideoFrame) -> Result<Vec<u8>> {
     let pixels = width
         .checked_mul(height)
         .ok_or_else(|| anyhow!("decoded video frame dimensions overflow"))?;
-    match frame.format {
-        VideoPixelFormat::Rgba8 => {
-            let expected = pixels * 4;
-            if frame.data.len() != expected {
-                anyhow::bail!(
-                    "RGBA frame size mismatch: got {}, expected {expected}",
-                    frame.data.len()
-                );
-            }
-            Ok(frame.data.to_vec())
-        }
-        VideoPixelFormat::Bgra8 => {
-            let expected = pixels * 4;
-            if frame.data.len() != expected {
-                anyhow::bail!(
-                    "BGRA frame size mismatch: got {}, expected {expected}",
-                    frame.data.len()
-                );
-            }
-            let mut rgba = Vec::with_capacity(expected);
-            for bgra in frame.data.chunks_exact(4) {
-                rgba.extend_from_slice(&[bgra[2], bgra[1], bgra[0], bgra[3]]);
-            }
-            Ok(rgba)
-        }
-        VideoPixelFormat::Nv12 => nv12_to_rgba(&frame.data, width, height),
-        VideoPixelFormat::I420 => i420_to_rgba(&frame.data, width, height),
-    }
+    let pixels = match frame.format {
+        VideoPixelFormat::Rgba8 => packed_pixels(&frame.data, pixels, "RGBA")?
+            .map(|p| Color32::from_rgb(p[0], p[1], p[2]))
+            .collect(),
+        VideoPixelFormat::Bgra8 => packed_pixels(&frame.data, pixels, "BGRA")?
+            .map(|p| Color32::from_rgb(p[2], p[1], p[0]))
+            .collect(),
+        VideoPixelFormat::Nv12 => nv12_to_pixels(&frame.data, width, height)?,
+        VideoPixelFormat::I420 => i420_to_pixels(&frame.data, width, height)?,
+    };
+    Ok(egui::ColorImage {
+        size: [width, height],
+        pixels,
+    })
 }
 
-fn nv12_to_rgba(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
+fn packed_pixels<'a>(
+    data: &'a [u8],
+    pixels: usize,
+    name: &str,
+) -> Result<std::slice::ChunksExact<'a, u8>> {
+    let expected = pixels * 4;
+    if data.len() != expected {
+        anyhow::bail!(
+            "{name} frame size mismatch: got {}, expected {expected}",
+            data.len()
+        );
+    }
+    Ok(data.chunks_exact(4))
+}
+
+fn nv12_to_pixels(data: &[u8], width: usize, height: usize) -> Result<Vec<Color32>> {
     let y_len = width * height;
     let uv_height = height.div_ceil(2);
     // NV12 chroma is interleaved (U,V per 2x2 block) with one chroma sample per
@@ -116,27 +126,22 @@ fn nv12_to_rgba(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
         );
     }
 
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let luma = data[y * width + x];
-            let uv_index = y_len + (y / 2) * uv_stride + (x / 2) * 2;
-            let u = data[uv_index];
-            let v = data[uv_index + 1];
-            push_yuv_as_rgba(&mut rgba, luma, u, v);
-        }
+    let (luma, chroma) = data.split_at(y_len);
+    let mut pixels = vec![Color32::BLACK; y_len];
+    let rows = pixels.chunks_exact_mut(width).zip(luma.chunks_exact(width));
+    for (y, (out, luma)) in rows.enumerate() {
+        let uv = &chroma[(y / 2) * uv_stride..][..uv_stride];
+        write_yuv_row(out, luma, uv.chunks_exact(2).map(|uv| (uv[0], uv[1])));
     }
-    Ok(rgba)
+    Ok(pixels)
 }
 
-fn i420_to_rgba(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
+fn i420_to_pixels(data: &[u8], width: usize, height: usize) -> Result<Vec<Color32>> {
     let y_len = width * height;
     let chroma_width = width.div_ceil(2);
     let chroma_height = height.div_ceil(2);
     let chroma_len = chroma_width * chroma_height;
-    let u_offset = y_len;
-    let v_offset = u_offset + chroma_len;
-    let expected = v_offset + chroma_len;
+    let expected = y_len + chroma_len * 2;
     if data.len() < expected {
         anyhow::bail!(
             "I420 frame too small: got {}, expected at least {expected}",
@@ -144,33 +149,40 @@ fn i420_to_rgba(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
         );
     }
 
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let chroma_index = (y / 2) * chroma_width + (x / 2);
-            push_yuv_as_rgba(
-                &mut rgba,
-                data[y * width + x],
-                data[u_offset + chroma_index],
-                data[v_offset + chroma_index],
+    let (luma, chroma) = data.split_at(y_len);
+    let (u_plane, v_plane) = chroma.split_at(chroma_len);
+    let mut pixels = vec![Color32::BLACK; y_len];
+    let rows = pixels.chunks_exact_mut(width).zip(luma.chunks_exact(width));
+    for (y, (out, luma)) in rows.enumerate() {
+        let start = (y / 2) * chroma_width;
+        let u = &u_plane[start..][..chroma_width];
+        let v = &v_plane[start..][..chroma_width];
+        write_yuv_row(out, luma, u.iter().copied().zip(v.iter().copied()));
+    }
+    Ok(pixels)
+}
+
+/// Full-range BT.601. Each (U, V) sample covers two luma columns, so its
+/// contribution is rounded once per pair and the per-pixel work stays integer.
+fn write_yuv_row(out: &mut [Color32], luma: &[u8], chroma: impl Iterator<Item = (u8, u8)>) {
+    // Offsets are within ±228. Biasing them positive makes the cast round to
+    // the nearest integer without a libm call on targets lacking SSE4.1.
+    let round = |offset: f32| (offset + 512.5) as i32 - 512;
+    for ((out, luma), (u, v)) in out.chunks_mut(2).zip(luma.chunks(2)).zip(chroma) {
+        let u = f32::from(u) - 128.0;
+        let v = f32::from(v) - 128.0;
+        let r = round(1.402 * v);
+        let g = round(-0.344_136 * u - 0.714_136 * v);
+        let b = round(1.772 * u);
+        for (pixel, &y) in out.iter_mut().zip(luma) {
+            let y = i32::from(y);
+            *pixel = Color32::from_rgb(
+                (y + r).clamp(0, 255) as u8,
+                (y + g).clamp(0, 255) as u8,
+                (y + b).clamp(0, 255) as u8,
             );
         }
     }
-    Ok(rgba)
-}
-
-fn push_yuv_as_rgba(out: &mut Vec<u8>, y: u8, u: u8, v: u8) {
-    let y = y as f32;
-    let u = u as f32 - 128.0;
-    let v = v as f32 - 128.0;
-    let r = y + 1.402 * v;
-    let g = y - 0.344_136 * u - 0.714_136 * v;
-    let b = y + 1.772 * u;
-    out.extend_from_slice(&[clamp_rgb(r), clamp_rgb(g), clamp_rgb(b), 255]);
-}
-
-fn clamp_rgb(value: f32) -> u8 {
-    value.round().clamp(0.0, 255.0) as u8
 }
 
 #[cfg(test)]
@@ -318,6 +330,88 @@ pub(crate) async fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
 mod tests {
     use super::*;
     use bytes::Bytes;
+
+    fn decoded_frame_to_rgba(frame: &DecodedVideoFrame) -> Result<Vec<u8>> {
+        let image = decoded_frame_to_color_image(frame)?;
+        Ok(image.pixels.iter().flat_map(|p| p.to_array()).collect())
+    }
+
+    #[test]
+    fn yuv_conversion_matches_the_bt601_formula() {
+        fn reference(y: u8, u: u8, v: u8) -> [u8; 4] {
+            let (y, u, v) = (y as f32, u as f32 - 128.0, v as f32 - 128.0);
+            let channel = |value: f32| value.round().clamp(0.0, 255.0) as u8;
+            [
+                channel(y + 1.402 * v),
+                channel(y - 0.344_136 * u - 0.714_136 * v),
+                channel(y + 1.772 * u),
+                255,
+            ]
+        }
+
+        let luma: Vec<u8> = (0..=255).step_by(17).collect();
+        let mut row = vec![Color32::BLACK; luma.len()];
+        for u in 0..=255 {
+            for v in 0..=255 {
+                write_yuv_row(&mut row, &luma, std::iter::repeat((u, v)));
+                for (&y, pixel) in luma.iter().zip(&row) {
+                    // Values that land on a half may round the other way.
+                    let (got, want) = (pixel.to_array(), reference(y, u, v));
+                    let close = got.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 1);
+                    assert!(close, "y={y} u={u} v={v}: got {got:?}, want {want:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn i420_and_nv12_layouts_agree() {
+        // 3x3 exercises odd widths and heights: 9 luma, then 2x2 U and V.
+        let luma = [10, 20, 30, 40, 50, 60, 70, 80, 90];
+        let frame = |format, chroma: [u8; 8]| DecodedVideoFrame {
+            width: 3,
+            height: 3,
+            format,
+            pts: None,
+            data: Bytes::from([&luma[..], &chroma[..]].concat()),
+        };
+        let nv12 = frame(VideoPixelFormat::Nv12, [90, 200, 91, 201, 92, 202, 93, 203]);
+        let i420 = frame(VideoPixelFormat::I420, [90, 91, 92, 93, 200, 201, 202, 203]);
+
+        let pixels = decoded_frame_to_rgba(&nv12).unwrap();
+        assert_eq!(pixels.len(), 3 * 3 * 4);
+        assert_eq!(pixels, decoded_frame_to_rgba(&i420).unwrap());
+    }
+
+    #[test]
+    fn repaints_upload_each_video_frame_once() {
+        let frame = |luma: u8| DecodedVideoFrame {
+            width: 2,
+            height: 2,
+            format: VideoPixelFormat::Bgra8,
+            pts: None,
+            data: Bytes::from(vec![luma; 16]),
+        };
+        let ctx = Context::default();
+        let mut video = VideoTexture::default();
+        let mut video_uploads = |frame: &DecodedVideoFrame| {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    video.show_frame(ui, frame).unwrap();
+                });
+            });
+            let id = video.texture.as_ref().unwrap().id();
+            let set = &output.textures_delta.set;
+            set.iter().filter(|(uploaded, _)| *uploaded == id).count()
+        };
+
+        let first = frame(1);
+        assert_eq!(video_uploads(&first), 1);
+        assert_eq!(video_uploads(&first), 0, "unchanged frame was re-uploaded");
+        // A new buffer is a new frame even when the pixels are the same.
+        assert_eq!(video_uploads(&frame(1)), 1);
+        assert_eq!(video_uploads(&frame(2)), 1);
+    }
 
     #[test]
     fn bgra_frame_converts_to_rgba() {

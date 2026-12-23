@@ -15,6 +15,9 @@ use crate::signaling::{establish_session, ClientSession};
 /// How long we wait for the user to finish the browser login before giving up.
 const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
+/// How often to look for the login result while the user is in the browser.
+const LOGIN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Application state machine.
 pub struct App {
     state: AppState,
@@ -177,6 +180,7 @@ impl App {
         self.poll_auth(ctx);
         self.poll_connect(ctx);
 
+        let shown = std::mem::discriminant(&self.state);
         match &self.state {
             AppState::Login => self.login_ui(ctx),
             AppState::Authenticating => self.authenticating_ui(ctx),
@@ -184,6 +188,11 @@ impl App {
             AppState::Connecting => self.connecting_ui(ctx),
             AppState::Connected => self.connected_ui(ctx),
             AppState::Error(msg) => self.error_ui(ctx, msg.clone()),
+        }
+        // The event loop sleeps between repaints, so a screen change made while
+        // drawing has to ask for the frame that shows it.
+        if std::mem::discriminant(&self.state) != shown {
+            ctx.request_repaint();
         }
     }
 
@@ -212,7 +221,7 @@ impl App {
                 self.auth_rx = None;
                 self.auth_token = None;
             }
-            Err(TryRecvError::Empty) => ctx.request_repaint(),
+            Err(TryRecvError::Empty) => ctx.request_repaint_after(LOGIN_POLL_INTERVAL),
             Err(TryRecvError::Disconnected) => {
                 self.state = AppState::Error("login task ended unexpectedly".to_string());
                 self.auth_rx = None;

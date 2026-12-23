@@ -131,6 +131,8 @@ pub async fn list_sessions(
     }))
 }
 
+/// A pending session has no connection yet. Clients that give up before opening
+/// the signaling socket leave one behind, so it must not count as running time.
 async fn ensure_usage_quota(
     state: &AppState,
     machine: &MachineAccessRow,
@@ -144,7 +146,7 @@ async fn ensure_usage_quota(
     let used_seconds: i64 = if let Some(org_id) = machine.organization_id {
         sqlx::query_scalar(
             r#"
-            SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(s.ended_at, NOW()) - s.started_at)))::BIGINT, 0)
+            SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (CASE WHEN s.status = 'pending' THEN s.started_at ELSE COALESCE(s.ended_at, NOW()) END - s.started_at)))::BIGINT, 0)
             FROM sessions s
             JOIN machines m ON m.id = s.machine_id
             WHERE m.organization_id = $1
@@ -157,7 +159,7 @@ async fn ensure_usage_quota(
     } else {
         sqlx::query_scalar(
             r#"
-            SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(s.ended_at, NOW()) - s.started_at)))::BIGINT, 0)
+            SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (CASE WHEN s.status = 'pending' THEN s.started_at ELSE COALESCE(s.ended_at, NOW()) END - s.started_at)))::BIGINT, 0)
             FROM sessions s
             JOIN machines m ON m.id = s.machine_id
             WHERE m.user_id = $1

@@ -11,6 +11,7 @@
 
 use anyhow::Result;
 use egui_wgpu::ScreenDescriptor;
+use std::time::{Duration, Instant};
 use winit::{
     event::Event,
     event_loop::{ControlFlow, EventLoop},
@@ -126,16 +127,23 @@ async fn main() -> Result<()> {
         app.handle_deep_link_url(&url);
     }
 
+    // When egui wants the next frame. `None` waits for window events, so an
+    // idle login screen or dashboard costs no CPU or GPU time.
+    let mut next_repaint = Some(Instant::now());
+
     // Event loop
     event_loop.run(move |event, window_target| {
-        window_target.set_control_flow(ControlFlow::Poll);
-
         match event {
             Event::WindowEvent { event, .. } => {
                 // Feed the event to egui for input handling. We still act on
                 // Resized / CloseRequested / RedrawRequested below regardless of
                 // whether egui consumed it.
-                let _ = egui_state.on_window_event(&window, &event);
+                let response = egui_state.on_window_event(&window, &event);
+                // egui also answers `repaint` to RedrawRequested itself.
+                if response.repaint && !matches!(event, winit::event::WindowEvent::RedrawRequested)
+                {
+                    window.request_redraw();
+                }
 
                 match event {
                     winit::event::WindowEvent::Resized(new_size)
@@ -149,7 +157,7 @@ async fn main() -> Result<()> {
                         window_target.exit();
                     }
                     winit::event::WindowEvent::RedrawRequested => {
-                        render_frame(
+                        let delay = render_frame(
                             &window,
                             &surface,
                             &device,
@@ -160,12 +168,20 @@ async fn main() -> Result<()> {
                             &mut renderer,
                             &mut app,
                         );
+                        next_repaint = Instant::now().checked_add(delay);
                     }
                     _ => {}
                 }
             }
             Event::AboutToWait => {
-                window.request_redraw();
+                if next_repaint.is_some_and(|at| at <= Instant::now()) {
+                    next_repaint = None;
+                    window.request_redraw();
+                }
+                window_target.set_control_flow(match next_repaint {
+                    Some(at) => ControlFlow::WaitUntil(at),
+                    None => ControlFlow::Wait,
+                });
             }
             _ => {}
         }
@@ -174,7 +190,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Run egui for one frame and present it via wgpu.
+/// Run egui for one frame and present it via wgpu. Returns how long egui can
+/// wait for the next frame if no window event arrives first.
 #[allow(clippy::too_many_arguments)]
 fn render_frame(
     window: &std::sync::Arc<winit::window::Window>,
@@ -186,11 +203,16 @@ fn render_frame(
     egui_state: &mut egui_winit::State,
     renderer: &mut egui_wgpu::Renderer,
     app: &mut App,
-) {
+) -> Duration {
     let raw_input = egui_state.take_egui_input(window);
     let egui_output = egui_context.run(raw_input, |ctx| {
         app.ui(ctx);
     });
+
+    let repaint_delay = egui_output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(Duration::ZERO, |viewport| viewport.repaint_delay);
 
     egui_state.handle_platform_output(window, egui_output.platform_output);
 
@@ -262,4 +284,5 @@ fn render_frame(
 
     queue.submit(std::iter::once(encoder.finish()));
     frame.present();
+    repaint_delay
 }

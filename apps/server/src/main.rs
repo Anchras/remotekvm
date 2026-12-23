@@ -50,6 +50,7 @@ async fn main() -> Result<()> {
     };
 
     let signaling = SignalingState::from_config(&config).await?;
+    signaling.clear_stale_connections(&db).await?;
 
     let state = Arc::new(AppState {
         db,
