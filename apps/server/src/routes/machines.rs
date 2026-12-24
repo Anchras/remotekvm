@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::auth::Claims;
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::websocket::disconnect_agent;
 
 /// GET /api/machines — List all machines accessible to the current user.
 pub async fn list_machines(
@@ -147,12 +148,14 @@ pub async fn rotate_token(
             .await?
             .ok_or_else(|| ApiError::NotFound("Machine not found".to_string()))?;
 
+    let mut tx = state.db.pool().begin().await?;
+
     // Revoke old tokens
     sqlx::query(
         "UPDATE machine_tokens SET revoked_at = NOW() WHERE machine_id = $1 AND revoked_at IS NULL",
     )
     .bind(machine.id)
-    .execute(state.db.pool())
+    .execute(&mut *tx)
     .await?;
 
     // Generate new token
@@ -163,15 +166,18 @@ pub async fn rotate_token(
     sqlx::query("UPDATE machines SET registration_token_hash = $1 WHERE id = $2")
         .bind(&token_hash)
         .bind(machine.id)
-        .execute(state.db.pool())
+        .execute(&mut *tx)
         .await?;
 
     // Store new token in rotation history
     sqlx::query("INSERT INTO machine_tokens (machine_id, token_hash) VALUES ($1, $2)")
         .bind(machine.id)
         .bind(&token_hash)
-        .execute(state.db.pool())
+        .execute(&mut *tx)
         .await?;
+
+    tx.commit().await?;
+    disconnect_agent(Arc::clone(&state), machine.id).await;
 
     Ok(Json(RegisterMachineResponse {
         id: machine.id.to_string(),
@@ -257,6 +263,8 @@ pub async fn delete_machine(
             "Machine not found or not owned by you".to_string(),
         ));
     }
+
+    disconnect_agent(Arc::clone(&state), machine_id).await;
 
     Ok(Json(serde_json::json!({"status": "deleted"})))
 }

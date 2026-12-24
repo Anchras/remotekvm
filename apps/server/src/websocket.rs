@@ -249,6 +249,15 @@ impl SignalingState {
         was_current
     }
 
+    /// Remove whichever agent is registered for `machine_id`.
+    async fn remove_agent(&self, machine_id: &str) -> bool {
+        let conn_id = self.agents.read().await.get(machine_id).map(|(id, _)| *id);
+        match conn_id {
+            Some(conn_id) => self.unregister_agent_if_current(machine_id, conn_id).await,
+            None => false,
+        }
+    }
+
     pub async fn record_session_route(&self, session_id: &str, machine_id: &str, user_id: &str) {
         if let Some(redis) = &self.redis {
             let agent_instance_id = self
@@ -580,14 +589,20 @@ pub async fn agent_ws_handler(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, ApiError> {
     // Validate registration token *before* upgrading the connection
-    let machine_id = validate_agent_token(&query.token, &state)
+    let token_hash = crate::util::hash_token(&query.token);
+    let machine_id = validate_agent_token(&token_hash, &state)
         .await
         .ok_or(ApiError::Unauthorized)?;
 
-    Ok(ws.on_upgrade(move |socket| handle_agent_socket(socket, state, machine_id)))
+    Ok(ws.on_upgrade(move |socket| handle_agent_socket(socket, state, machine_id, token_hash)))
 }
 
-async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machine_id: uuid::Uuid) {
+async fn handle_agent_socket(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    machine_id: uuid::Uuid,
+    token_hash: String,
+) {
     info!(machine_id = %machine_id, "agent websocket connected");
 
     // Create a bounded channel for forwarding messages to this agent. The
@@ -596,19 +611,29 @@ async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machin
     let conn_id = state.signaling.next_conn_id();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<SignalingMessage>(WS_CHANNEL_SIZE);
     let connecting = state.signaling.agent_lifecycle.lock().await;
+    // Mark machine as online, unless its token changed since it was validated.
+    match sqlx::query(
+        r#"
+        UPDATE machines SET online = true, last_seen = NOW()
+        WHERE id = $1 AND registration_token_hash = $2
+        "#,
+    )
+    .bind(machine_id)
+    .bind(&token_hash)
+    .execute(state.db.pool())
+    .await
+    {
+        Ok(result) if result.rows_affected() == 0 => {
+            info!(machine_id = %machine_id, "agent token is no longer current");
+            return;
+        }
+        Ok(_) => {}
+        Err(e) => error!(error = %e, "failed to mark machine as online"),
+    }
     state
         .signaling
         .register_agent(&machine_id.to_string(), conn_id, tx)
         .await;
-    // Mark machine as online
-    if let Err(e) =
-        sqlx::query("UPDATE machines SET online = true, last_seen = NOW() WHERE id = $1")
-            .bind(machine_id)
-            .execute(state.db.pool())
-            .await
-    {
-        error!(error = %e, "failed to mark machine as online");
-    }
     drop(connecting);
     let mut keepalive = Keepalive::new(state.signaling.keepalive);
 
@@ -618,6 +643,11 @@ async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machin
             alive = keepalive.tick() => {
                 if !alive {
                     warn!(machine_id = %machine_id, "agent stopped answering pings");
+                    break;
+                }
+                // Another server instance may have changed the token.
+                if !agent_token_is_current(&state, machine_id, &token_hash).await {
+                    info!(machine_id = %machine_id, "agent token is no longer current");
                     break;
                 }
                 state.signaling.refresh_agent(&machine_id.to_string(), conn_id).await;
@@ -676,29 +706,70 @@ async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machin
         .await;
 
     if was_current {
-        if let Err(e) = sqlx::query("UPDATE machines SET online = false WHERE id = $1")
-            .bind(machine_id)
-            .execute(state.db.pool())
-            .await
-        {
-            error!(error = %e, "failed to mark machine as offline");
-        }
-        if let Err(e) = end_machine_sessions(&state, machine_id).await {
-            error!(error = %e, "failed to end machine sessions");
-        }
+        record_agent_gone(&state, machine_id).await;
     }
     drop(tearing_down);
 
     info!(machine_id = %machine_id, superseded = !was_current, "agent disconnected");
 }
 
-async fn validate_agent_token(token: &str, state: &AppState) -> Option<uuid::Uuid> {
-    let token_hash = crate::util::hash_token(token);
+/// Close a machine's agent connection because its token changed or the machine
+/// was deleted. Call after that change is committed.
+///
+/// Runs as its own task so that a caller who hangs up cannot leave it half done.
+pub async fn disconnect_agent(state: Arc<AppState>, machine_id: uuid::Uuid) {
+    let task = tokio::spawn(async move {
+        let _tearing_down = state.signaling.agent_lifecycle.lock().await;
+        // Dropping the routing entry closes the agent's queue, which ends its
+        // socket loop.
+        if state.signaling.remove_agent(&machine_id.to_string()).await {
+            record_agent_gone(&state, machine_id).await;
+        }
+    });
+    if let Err(e) = task.await {
+        error!(error = %e, "failed to disconnect agent");
+    }
+}
 
+/// Record that no agent is connected. Hold `agent_lifecycle` while calling.
+async fn record_agent_gone(state: &AppState, machine_id: uuid::Uuid) {
+    if let Err(e) = sqlx::query("UPDATE machines SET online = false WHERE id = $1")
+        .bind(machine_id)
+        .execute(state.db.pool())
+        .await
+    {
+        error!(error = %e, "failed to mark machine as offline");
+    }
+    if let Err(e) = end_machine_sessions(state, machine_id).await {
+        error!(error = %e, "failed to end machine sessions");
+    }
+}
+
+/// Whether the token an agent connected with still belongs to its machine. A
+/// database error counts as yes, so an outage does not drop every agent.
+async fn agent_token_is_current(
+    state: &AppState,
+    machine_id: uuid::Uuid,
+    token_hash: &str,
+) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM machines WHERE id = $1 AND registration_token_hash = $2)",
+    )
+    .bind(machine_id)
+    .bind(token_hash)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap_or_else(|e| {
+        warn!(error = %e, "failed to check agent token");
+        true
+    })
+}
+
+async fn validate_agent_token(token_hash: &str, state: &AppState) -> Option<uuid::Uuid> {
     let result = sqlx::query_as::<_, MachineIdRow>(
         "SELECT id FROM machines WHERE registration_token_hash = $1",
     )
-    .bind(&token_hash)
+    .bind(token_hash)
     .fetch_optional(state.db.pool())
     .await;
 

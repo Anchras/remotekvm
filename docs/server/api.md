@@ -145,7 +145,17 @@ Request a connection to a machine. The server will forward this to the agent.
 
 #### `DELETE /api/machines/{id}`
 
-Delete a machine registration.
+Delete a machine registration. Its agent is disconnected.
+
+#### `POST /api/machines/{id}/rotate-token`
+
+Replace the registration token. Only the machine's owner can do this. The
+response has the same fields as registration. The old token stops working, and
+an agent connected with it is disconnected before the response is sent. Restart
+the agent with the new token.
+
+With several server instances, an agent connected to another instance is
+disconnected at its next ping.
 
 ### Organizations
 
