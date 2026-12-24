@@ -1,6 +1,6 @@
 use axum::{
     extract::{
-        ws::{Message, WebSocket},
+        ws::{CloseFrame, Message, WebSocket},
         Query, State, WebSocketUpgrade,
     },
     response::Response,
@@ -28,6 +28,9 @@ const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(30);
 /// Pings that may go unanswered before a connection counts as lost.
 const MISSED_PINGS: u32 = 3;
+/// Tells an agent that a newer connection took its place, so that it does not
+/// reconnect and take the place back.
+const CLOSE_REPLACED: u16 = 4001;
 const REDIS_KEY_PREFIX: &str = "remotekvm:signaling";
 
 /// A registered agent socket: its forward channel plus a unique connection id
@@ -660,7 +663,14 @@ async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machin
                             break;
                         }
                     }
-                    None => break,
+                    None => {
+                        let close = CloseFrame {
+                            code: CLOSE_REPLACED,
+                            reason: "replaced by another connection".into(),
+                        };
+                        let _ = send_frame(&mut socket, Message::Close(Some(close))).await;
+                        break;
+                    }
                 }
             }
         }

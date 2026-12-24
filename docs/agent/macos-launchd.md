@@ -35,6 +35,10 @@ To unload:
 launchctl bootout gui/$(id -u)/io.remotekvm.agent
 ```
 
+The agent reconnects by itself when the server restarts or the network drops,
+waiting up to a minute between attempts. It exits when another agent connects
+with the same token. launchd does not restart it in that case.
+
 ## Permissions
 
 Run the agent once in the foreground from Terminal before relying on launchd:

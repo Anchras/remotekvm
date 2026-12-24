@@ -1,10 +1,38 @@
 use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
+use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{self, protocol::Message},
+};
 
 use crate::signaling::ConnectionRequest;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Pings that may go unanswered before the connection counts as lost.
+const MISSED_PINGS: u32 = 3;
+/// Close code the server sends when it drops this connection for a newer one.
+const CLOSE_REPLACED: u16 = 4001;
+
+/// What the server wants from this agent.
+#[derive(Debug)]
+pub enum ServerEvent {
+    Connect(ConnectionRequest),
+    /// Another connection took over this machine. Reconnecting would only take
+    /// it back, and the two agents would keep displacing each other.
+    Replaced,
+}
+
+/// Whether a connection attempt failed because the server refused the token.
+pub fn is_refused(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<tungstenite::Error>(),
+        Some(tungstenite::Error::Http(response)) if matches!(response.status().as_u16(), 401 | 403)
+    )
+}
 
 /// WebSocket client for the SaaS coordination server.
 ///
@@ -32,19 +60,25 @@ impl Drop for ServerClient {
 
 impl ServerClient {
     /// Connect, send `hello`, and start the reader/writer tasks. Returns the
-    /// client plus a receiver of inbound connection requests.
+    /// client plus a receiver of server events, which ends with the connection.
+    ///
+    /// The server is pinged every `ping_interval`. A connection that is lost
+    /// without closing, for example while this machine sleeps, is otherwise
+    /// silent forever.
     pub async fn connect(
         url: &str,
         token: &str,
-    ) -> Result<(Self, UnboundedReceiver<ConnectionRequest>)> {
+        ping_interval: Duration,
+    ) -> Result<(Self, UnboundedReceiver<ServerEvent>)> {
         let url_with_token = format!("{}?token={}", url, urlencoding::encode(token));
-        let (ws_stream, _) = connect_async(&url_with_token)
+        let (ws_stream, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(&url_with_token))
             .await
+            .context("Timed out connecting to SaaS server WebSocket")?
             .context("Failed to connect to SaaS server WebSocket")?;
 
         let (mut write, mut read) = ws_stream.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
-        let (req_tx, req_rx) = mpsc::unbounded_channel::<ConnectionRequest>();
+        let (req_tx, req_rx) = mpsc::unbounded_channel::<ServerEvent>();
 
         // Announce ourselves.
         let hello = serde_json::json!({ "type": "hello", "version": env!("CARGO_PKG_VERSION") });
@@ -55,7 +89,15 @@ impl ServerClient {
 
         // Writer task: drain the outbound queue onto the socket.
         let writer = tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
+            let first_ping = tokio::time::Instant::now() + ping_interval;
+            let mut pings = tokio::time::interval_at(first_ping, ping_interval);
+            pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let msg = tokio::select! {
+                    msg = out_rx.recv() => msg,
+                    _ = pings.tick() => Some(Message::Ping(Vec::new())),
+                };
+                let Some(msg) = msg else { break };
                 if matches!(msg, Message::Close(_)) {
                     let _ = write.close().await;
                     break;
@@ -70,14 +112,24 @@ impl ServerClient {
         // Reader task: dispatch inbound messages.
         let reader_out = out_tx.clone();
         let reader = tokio::spawn(async move {
-            while let Some(msg) = read.next().await {
+            loop {
+                let msg =
+                    match tokio::time::timeout(ping_interval * MISSED_PINGS, read.next()).await {
+                        Ok(Some(msg)) => msg,
+                        Ok(None) => break,
+                        Err(_) => {
+                            tracing::warn!("server stopped answering pings");
+                            break;
+                        }
+                    };
                 match msg {
                     Ok(Message::Text(text)) => {
                         if let Ok(signal) = serde_json::from_str::<ServerSignal>(&text) {
                             match signal {
                                 ServerSignal::ConnectRequest { session_id, offer }
                                 | ServerSignal::SignalingOffer { session_id, offer } => {
-                                    let _ = req_tx.send(ConnectionRequest { session_id, offer });
+                                    let request = ConnectionRequest { session_id, offer };
+                                    let _ = req_tx.send(ServerEvent::Connect(request));
                                 }
                                 ServerSignal::Heartbeat => {
                                     let hb = serde_json::json!({ "type": "heartbeat" });
@@ -86,6 +138,10 @@ impl ServerClient {
                                 _ => tracing::debug!("received signal: {:?}", signal),
                             }
                         }
+                    }
+                    Ok(Message::Close(Some(frame))) if u16::from(frame.code) == CLOSE_REPLACED => {
+                        let _ = req_tx.send(ServerEvent::Replaced);
+                        break;
                     }
                     Ok(Message::Close(_)) | Err(_) => {
                         tracing::warn!("server closed agent websocket connection");
@@ -108,8 +164,7 @@ impl ServerClient {
     /// Give the writer a chance to send the close frame before task teardown.
     pub async fn close(&self) {
         if self.outbound.send(Message::Close(None)).is_ok() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.outbound.closed())
-                .await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.outbound.closed()).await;
         }
     }
 
