@@ -21,6 +21,7 @@ use winit::{
 mod app;
 mod auth;
 mod config;
+mod keyframe;
 mod media;
 mod render;
 mod server_client;
