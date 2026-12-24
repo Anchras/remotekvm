@@ -1,5 +1,7 @@
+use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,6 +10,54 @@ pub fn hash_token(token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+/// The network a request came from, for limits kept per client.
+///
+/// A peer on a private address is taken to be our own proxy. The last
+/// `X-Forwarded-For` entry is the address that proxy saw; earlier entries are
+/// whatever the client sent. IPv6 clients count per /64, because one client
+/// usually has a whole /64 to itself.
+pub fn client_network(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    let peer = peer.to_canonical();
+    let forwarded = || {
+        let value = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
+            .or_else(|| headers.get("x-real-ip"))?;
+        let last = value.to_str().ok()?.rsplit(',').next()?.trim();
+        let addr = last
+            .parse::<IpAddr>()
+            .or_else(|_| last.parse::<SocketAddr>().map(|addr| addr.ip()));
+        Some(addr.ok()?.to_canonical())
+    };
+    let client = if is_private(peer) {
+        forwarded().unwrap_or(peer)
+    } else {
+        peer
+    };
+    match client {
+        IpAddr::V6(ip) => Ipv6Addr::from(u128::from(ip) & (!0 << 64)).into(),
+        v4 => v4,
+    }
+}
+
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            // 100.64.0.0/10 is shared address space, used by tailnets.
+            let [a, b, ..] = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || (a == 100 && b & 0xc0 == 64)
+        }
+        IpAddr::V6(ip) => {
+            let prefix = ip.segments()[0];
+            ip.is_loopback() || prefix & 0xfe00 == 0xfc00 || prefix & 0xffc0 == 0xfe80
+        }
+    }
 }
 
 /// Small fixed-window limiter for public auth entry points.
@@ -57,5 +107,73 @@ impl RateLimiter {
         }
         bucket.count += 1;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network(peer: &str, headers: &[(&'static str, &str)]) -> String {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.append(*name, value.parse().unwrap());
+        }
+        client_network(peer.parse().unwrap(), &map).to_string()
+    }
+
+    #[test]
+    fn a_proxy_names_the_client_in_its_last_entry() {
+        for proxy in [
+            "127.0.0.1",
+            "10.0.0.2",
+            "100.64.0.9",
+            "::ffff:172.17.0.1",
+            "fd00::1",
+        ] {
+            let forwarded = [("x-forwarded-for", "192.0.2.1, 203.0.113.10")];
+            assert_eq!(network(proxy, &forwarded), "203.0.113.10", "{proxy}");
+        }
+        let repeated = [
+            ("x-forwarded-for", "192.0.2.1"),
+            ("x-forwarded-for", "203.0.113.10:4711"),
+        ];
+        assert_eq!(network("127.0.0.1", &repeated), "203.0.113.10");
+        assert_eq!(
+            network("127.0.0.1", &[("x-real-ip", "203.0.113.10")]),
+            "203.0.113.10"
+        );
+    }
+
+    #[test]
+    fn headers_from_a_public_peer_are_ignored() {
+        for peer in ["198.51.100.7", "100.128.0.1", "172.32.0.1"] {
+            let forwarded = [
+                ("x-forwarded-for", "203.0.113.10"),
+                ("x-real-ip", "203.0.113.10"),
+            ];
+            assert_eq!(network(peer, &forwarded), peer);
+        }
+    }
+
+    #[test]
+    fn an_unusable_header_falls_back_to_the_peer() {
+        assert_eq!(network("127.0.0.1", &[]), "127.0.0.1");
+        for value in ["", "unknown", "203.0.113.10, "] {
+            assert_eq!(
+                network("127.0.0.1", &[("x-forwarded-for", value)]),
+                "127.0.0.1"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_clients_share_a_limit_per_64() {
+        let a = [("x-forwarded-for", "2001:db8:1:2:aaaa::1")];
+        let b = [("x-forwarded-for", "2001:db8:1:2:bbbb::2")];
+        let other = [("x-forwarded-for", "2001:db8:1:3::1")];
+        assert_eq!(network("::1", &a), "2001:db8:1:2::");
+        assert_eq!(network("::1", &a), network("::1", &b));
+        assert_ne!(network("::1", &a), network("::1", &other));
     }
 }

@@ -423,7 +423,11 @@ All errors follow this format:
 
 ## Rate Limits
 
-- Authentication endpoints: 10 requests per minute per IP
+- Authentication endpoints: 30 requests per minute per client address, or per
+  /64 network for IPv6. When the request comes from a private, loopback or
+  tailnet address, that peer is taken to be the reverse proxy and the client is
+  the last entry in its `X-Forwarded-For` header. Run one proxy in front of the
+  server, and do not publish the server's own port.
 - API endpoints: 100 requests per minute per user
 - WebSocket connections: 5 concurrent per user
 

@@ -5,14 +5,15 @@
 //! application in-process against an isolated test database.
 
 use axum::{
-    extract::State,
-    http::{header, Request, StatusCode},
+    extract::{ConnectInfo, State},
+    http::{Request, StatusCode},
     middleware,
     response::IntoResponse,
     routing::put,
     routing::{delete, get, post},
     Router,
 };
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 pub mod auth;
@@ -30,7 +31,9 @@ use state::AppState;
 /// Build the full Axum router for the server.
 ///
 /// Split out of `main` so both the binary and the integration tests construct
-/// the exact same application.
+/// the exact same application. Serve it with
+/// `into_make_service_with_connect_info::<SocketAddr>()`: sign-in limits are
+/// kept per client address.
 pub fn create_app(state: Arc<AppState>) -> Router {
     use tower_http::trace::TraceLayer;
 
@@ -126,22 +129,14 @@ async fn auth_rate_limit(
     req: Request<axum::body::Body>,
     next: middleware::Next,
 ) -> impl IntoResponse {
-    let key = req
-        .headers()
-        .get("x-forwarded-for")
-        .or_else(|| req.headers().get("x-real-ip"))
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_string())
-        .or_else(|| {
-            req.headers()
-                .get(header::USER_AGENT)
-                .and_then(|value| value.to_str().ok())
-                .map(|value| format!("ua:{value}"))
-        })
-        .unwrap_or_else(|| "anonymous".to_string());
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    let key = peer.map_or_else(
+        || "unknown".to_string(),
+        |peer| util::client_network(peer, req.headers()).to_string(),
+    );
 
     if !state.auth_rate_limiter.check(&key) {
         return (
