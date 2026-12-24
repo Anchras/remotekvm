@@ -1713,6 +1713,334 @@ async fn unanswered_sessions_do_not_use_up_the_quota(pool: PgPool) {
     wait_for_disconnects(&pool).await;
 }
 
+type ClientSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_agent(srv: &TestServer, token: &str) -> ClientSocket {
+    tokio_tungstenite::connect_async(srv.ws_url(&format!("/agent?token={token}")))
+        .await
+        .expect("agent should connect")
+        .0
+}
+
+/// Wait until the server has registered `count` agents as online.
+async fn wait_for_online(pool: &PgPool, count: i64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM machines WHERE online")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            != count
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("agents did not come online");
+}
+
+/// Wait until the agent can be reached, which is shortly after it is online.
+async fn wait_for_registration(signaling: &SignalingState, machine_id: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !signaling.is_agent_online(machine_id).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("agent did not register");
+}
+
+/// Make every update of `table` fail until the trigger `broken` is dropped.
+async fn break_updates(pool: &PgPool, table: &str) {
+    let sql = format!(
+        "CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'broken for a test'; END $$;
+         CREATE TRIGGER broken BEFORE UPDATE ON {table} EXECUTE FUNCTION fail()"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Read until the server closes the socket.
+async fn wait_for_close(mut ws: ClientSocket) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await
+    .expect("the server should close this connection");
+}
+
+#[sqlx::test]
+async fn rotating_a_token_replaces_the_connected_agent(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let srv = spawn(build_state(pool.clone(), "http://unused".into())).await;
+    let (machine_id, old_token) = register_machine(&srv, &jwt, "Box").await;
+    let (_, other_token) = register_machine(&srv, &jwt, "Other").await;
+    let old = connect_agent(&srv, &old_token).await;
+    let mut other = connect_agent(&srv, &other_token).await;
+    wait_for_online(&pool, 2).await;
+    let session = insert_old_session(&pool, user, &machine_id, "active").await;
+
+    let resp = srv
+        .http
+        .post(srv.url(&format!("/api/machines/{machine_id}/rotate-token")))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+
+    // By the time the new token is handed out, the old agent is gone.
+    let online: Vec<String> = sqlx::query_scalar("SELECT name FROM machines WHERE online")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(online, ["Other"]);
+    wait_for_close(old).await;
+    assert_eq!(ended_session_hours(&pool, session).await, 2);
+    assert!(
+        tokio_tungstenite::connect_async(srv.ws_url(&format!("/agent?token={old_token}")))
+            .await
+            .is_err(),
+        "the old token must be refused"
+    );
+
+    let new = connect_agent(&srv, body["registration_token"].as_str().unwrap()).await;
+    wait_for_online(&pool, 2).await;
+    other.send(Message::Ping(Vec::new())).await.unwrap();
+    let pong = tokio::time::timeout(Duration::from_secs(5), other.next()).await;
+    assert!(
+        matches!(pong, Ok(Some(Ok(Message::Pong(_))))),
+        "other machines keep their connection"
+    );
+
+    drop((new, other));
+    wait_for_disconnects(&pool).await;
+}
+
+#[sqlx::test]
+async fn deleting_a_machine_closes_its_agent_connection(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let stranger = insert_user(&pool, "workos_other", "other@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let state = build_state(pool.clone(), "http://unused".into());
+    let signaling = state.signaling.clone();
+    let srv = spawn(state).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
+    let agent = connect_agent(&srv, &token).await;
+    wait_for_registration(&signaling, &machine_id).await;
+
+    let delete = |jwt: String| {
+        srv.http
+            .delete(srv.url(&format!("/api/machines/{machine_id}")))
+            .bearer_auth(jwt)
+            .send()
+    };
+    // Someone else's attempt is refused and leaves the agent connected.
+    let resp = delete(jwt_for(stranger, "other@example.com"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    assert!(signaling.is_agent_online(&machine_id).await);
+
+    assert_eq!(delete(jwt).await.unwrap().status(), 200);
+    assert!(!signaling.is_agent_online(&machine_id).await);
+    wait_for_close(agent).await;
+    wait_for_disconnects(&pool).await;
+}
+
+#[sqlx::test]
+async fn an_agent_whose_token_changed_elsewhere_is_closed_at_the_next_ping(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let mut state = build_state(pool.clone(), "http://unused".into());
+    Arc::get_mut(&mut state).unwrap().signaling =
+        SignalingState::new().with_keepalive(Duration::from_millis(200));
+    let srv = spawn(state).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
+    let agent = connect_agent(&srv, &token).await;
+    wait_for_online(&pool, 1).await;
+
+    // Another server instance rotated the token, and an agent with the new one
+    // is already connected there and in use.
+    sqlx::query("UPDATE machines SET registration_token_hash = 'other'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let session = insert_old_session(&pool, user, &machine_id, "active").await;
+    wait_for_close(agent).await;
+
+    let (online, status): (bool, String) = sqlx::query_as(
+        "SELECT m.online, s.status FROM sessions s JOIN machines m ON m.id = s.machine_id
+         WHERE s.id = $1",
+    )
+    .bind(session)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(online, "the new agent must stay online");
+    assert_eq!(status, "active", "its session must stay open");
+    pool.close().await;
+}
+
+#[sqlx::test]
+async fn a_rotation_that_cannot_end_sessions_changes_nothing(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let state = build_state(pool.clone(), "http://unused".into());
+    let signaling = state.signaling.clone();
+    let srv = spawn(state).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
+    let agent = connect_agent(&srv, &token).await;
+    wait_for_registration(&signaling, &machine_id).await;
+    insert_old_session(&pool, user, &machine_id, "active").await;
+    break_updates(&pool, "sessions").await;
+
+    let rotate = || {
+        srv.http
+            .post(srv.url(&format!("/api/machines/{machine_id}/rotate-token")))
+            .bearer_auth(&jwt)
+            .send()
+    };
+    assert_eq!(rotate().await.unwrap().status(), 500);
+    assert!(signaling.is_agent_online(&machine_id).await);
+    let revoked: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM machine_tokens WHERE revoked_at IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(revoked, 0, "the old token must keep working");
+
+    sqlx::raw_sql("DROP TRIGGER broken ON sessions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rotate().await.unwrap().status(), 200);
+    wait_for_close(agent).await;
+    wait_for_disconnects(&pool).await;
+}
+
+#[sqlx::test]
+async fn an_agent_that_cannot_be_marked_online_is_refused(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let state = build_state(pool.clone(), "http://unused".into());
+    let signaling = state.signaling.clone();
+    let srv = spawn(state).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
+    break_updates(&pool, "machines").await;
+
+    wait_for_close(connect_agent(&srv, &token).await).await;
+    assert!(!signaling.is_agent_online(&machine_id).await);
+    wait_for_disconnects(&pool).await;
+}
+
+#[sqlx::test]
+async fn a_rotation_waits_for_a_replaced_connection_too(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let state = build_state(pool.clone(), "http://unused".into());
+    let signaling = state.signaling.clone();
+    let srv = spawn(state).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
+
+    // The first agent does not read, so the server gets stuck sending to it.
+    let mut first = connect_agent(&srv, &token).await;
+    wait_for_registration(&signaling, &machine_id).await;
+    const QUEUED: usize = 10;
+    for _ in 0..QUEUED {
+        let offer = SignalingMessage::SignalingOffer {
+            session_id: String::new(),
+            offer: "x".repeat(4 << 20),
+        };
+        assert!(signaling.notify_agent(&machine_id, offer).await);
+    }
+    let mut second = connect_agent(&srv, &token).await;
+    // It has taken over once a message arrives there.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            signaling
+                .notify_agent(&machine_id, SignalingMessage::Heartbeat)
+                .await;
+            let next = tokio::time::timeout(Duration::from_millis(100), second.next()).await;
+            if matches!(next, Ok(Some(Ok(Message::Text(_))))) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the second connection should take over");
+
+    let rotation = tokio::spawn(
+        srv.http
+            .post(srv.url(&format!("/api/machines/{machine_id}/rotate-token")))
+            .bearer_auth(&jwt)
+            .send(),
+    );
+    wait_for_close(second).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !rotation.is_finished(),
+        "the first connection is still open"
+    );
+
+    let mut received = 0;
+    while let Ok(Some(Ok(message))) =
+        tokio::time::timeout(Duration::from_secs(5), first.next()).await
+    {
+        received += usize::from(message.is_text());
+    }
+    assert!(received < QUEUED, "queued messages must not be sent");
+    assert_eq!(rotation.await.unwrap().unwrap().status(), 200);
+    wait_for_disconnects(&pool).await;
+}
+
+#[sqlx::test]
+async fn a_token_cannot_change_halfway_through_cleanup(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let state = build_state(pool.clone(), "http://unused".into());
+    let signaling = state.signaling.clone();
+    let srv = spawn(state).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
+    let agent = connect_agent(&srv, &token).await;
+    wait_for_registration(&signaling, &machine_id).await;
+    insert_old_session(&pool, user, &machine_id, "active").await;
+
+    // Hold up the cleanup at the point where it ends the session.
+    let mut session_lock = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM sessions FOR UPDATE")
+        .execute(&mut *session_lock)
+        .await
+        .unwrap();
+    drop(agent);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cleanup should wait for the session");
+
+    let rotation = sqlx::query("SELECT id FROM machines FOR UPDATE NOWAIT")
+        .execute(&pool)
+        .await;
+    assert!(rotation.is_err(), "a rotation has to wait for the cleanup");
+    session_lock.rollback().await.unwrap();
+    wait_for_disconnects(&pool).await;
+}
+
 /// Insert a session that started two hours ago and return its id.
 async fn insert_old_session(pool: &PgPool, user: Uuid, machine_id: &str, status: &str) -> Uuid {
     sqlx::query_scalar(

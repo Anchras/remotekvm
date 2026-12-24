@@ -37,11 +37,42 @@ const REDIS_KEY_PREFIX: &str = "remotekvm:signaling";
 /// so a reconnecting agent doesn't get torn down by the old socket's cleanup.
 type AgentEntry = (u64, tokio::sync::mpsc::Sender<SignalingMessage>);
 
+/// An agent socket that is still open, whether or not messages go to it.
+#[derive(Clone)]
+struct AgentSocket {
+    machine_id: uuid::Uuid,
+    /// Hash of the token the agent connected with.
+    token_hash: String,
+    /// Tells the socket loop to stop at once, queued messages included.
+    stop: Arc<tokio::sync::Notify>,
+    /// Closes along with the socket.
+    open: tokio::sync::watch::Receiver<()>,
+}
+
+type AgentSockets = Arc<std::sync::Mutex<HashMap<u64, AgentSocket>>>;
+
+/// Keeps a socket listed in [`SignalingState::agent_sockets`] until dropped.
+struct ListedSocket {
+    sockets: AgentSockets,
+    conn_id: u64,
+    stop: Arc<tokio::sync::Notify>,
+    _open: tokio::sync::watch::Sender<()>,
+}
+
+impl Drop for ListedSocket {
+    fn drop(&mut self) {
+        self.sockets.lock().unwrap().remove(&self.conn_id);
+    }
+}
+
 /// Shared state for WebSocket connections.
 #[derive(Clone)]
 pub struct SignalingState {
     /// Map of machine_id -> (connection id, agent WebSocket sender)
     agents: Arc<RwLock<HashMap<String, AgentEntry>>>,
+    /// Map of connection id -> open agent socket. Unlike `agents`, it includes
+    /// sockets that a newer connection has replaced but that are not closed yet.
+    agent_sockets: AgentSockets,
     /// Map of session_id -> client WebSocket sender
     clients: Arc<RwLock<HashMap<String, tokio::sync::mpsc::Sender<SignalingMessage>>>>,
     /// Monotonic source of per-connection ids.
@@ -79,6 +110,7 @@ impl SignalingState {
     pub fn new() -> Self {
         Self {
             agents: Arc::new(RwLock::new(HashMap::new())),
+            agent_sockets: Arc::default(),
             clients: Arc::new(RwLock::new(HashMap::new())),
             next_conn_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             instance_id: format!("local-{}", uuid::Uuid::new_v4()),
@@ -250,6 +282,41 @@ impl SignalingState {
         }
 
         was_current
+    }
+
+    fn list_socket(
+        &self,
+        conn_id: u64,
+        machine_id: uuid::Uuid,
+        token_hash: String,
+    ) -> ListedSocket {
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let (open_tx, open) = tokio::sync::watch::channel(());
+        let socket = AgentSocket {
+            machine_id,
+            token_hash,
+            stop: Arc::clone(&stop),
+            open,
+        };
+        self.agent_sockets.lock().unwrap().insert(conn_id, socket);
+        ListedSocket {
+            sockets: Arc::clone(&self.agent_sockets),
+            conn_id,
+            stop,
+            _open: open_tx,
+        }
+    }
+
+    /// The open agent sockets of a machine that connected with this token.
+    fn sockets_using(&self, machine_id: uuid::Uuid, token_hash: &str) -> Vec<(u64, AgentSocket)> {
+        let sockets = self.agent_sockets.lock().unwrap();
+        sockets
+            .iter()
+            .filter(|(_, socket)| {
+                socket.machine_id == machine_id && socket.token_hash == token_hash
+            })
+            .map(|(conn_id, socket)| (*conn_id, socket.clone()))
+            .collect()
     }
 
     pub async fn record_session_route(&self, session_id: &str, machine_id: &str, user_id: &str) {
@@ -583,14 +650,20 @@ pub async fn agent_ws_handler(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, ApiError> {
     // Validate registration token *before* upgrading the connection
-    let machine_id = validate_agent_token(&query.token, &state)
+    let token_hash = crate::util::hash_token(&query.token);
+    let machine_id = validate_agent_token(&token_hash, &state)
         .await
         .ok_or(ApiError::Unauthorized)?;
 
-    Ok(ws.on_upgrade(move |socket| handle_agent_socket(socket, state, machine_id)))
+    Ok(ws.on_upgrade(move |socket| handle_agent_socket(socket, state, machine_id, token_hash)))
 }
 
-async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machine_id: uuid::Uuid) {
+async fn handle_agent_socket(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    machine_id: uuid::Uuid,
+    token_hash: String,
+) {
     info!(machine_id = %machine_id, "agent websocket connected");
 
     // Create a bounded channel for forwarding messages to this agent. The
@@ -599,28 +672,56 @@ async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machin
     let conn_id = state.signaling.next_conn_id();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<SignalingMessage>(WS_CHANNEL_SIZE);
     let connecting = state.signaling.agent_lifecycle.lock().await;
+    // Mark machine as online, unless its token changed since it was validated.
+    match sqlx::query(
+        r#"
+        UPDATE machines SET online = true, last_seen = NOW()
+        WHERE id = $1 AND registration_token_hash = $2
+        "#,
+    )
+    .bind(machine_id)
+    .bind(&token_hash)
+    .execute(state.db.pool())
+    .await
+    {
+        Ok(result) if result.rows_affected() == 0 => {
+            info!(machine_id = %machine_id, "agent token is no longer current");
+            return;
+        }
+        Ok(_) => {}
+        // Without an answer the token may have been revoked.
+        Err(e) => {
+            error!(error = %e, "failed to mark machine as online");
+            return;
+        }
+    }
     state
         .signaling
         .register_agent(&machine_id.to_string(), conn_id, tx)
         .await;
-    // Mark machine as online
-    if let Err(e) =
-        sqlx::query("UPDATE machines SET online = true, last_seen = NOW() WHERE id = $1")
-            .bind(machine_id)
-            .execute(state.db.pool())
-            .await
-    {
-        error!(error = %e, "failed to mark machine as online");
-    }
+    let listed = state
+        .signaling
+        .list_socket(conn_id, machine_id, token_hash.clone());
     drop(connecting);
     let mut keepalive = Keepalive::new(state.signaling.keepalive);
 
     // Main loop: read from socket and from the forward channel
     loop {
         tokio::select! {
+            // Checked first, so that nothing queued is sent once told to stop.
+            biased;
+            _ = listed.stop.notified() => {
+                info!(machine_id = %machine_id, "agent token is no longer current");
+                break;
+            }
             alive = keepalive.tick() => {
                 if !alive {
                     warn!(machine_id = %machine_id, "agent stopped answering pings");
+                    break;
+                }
+                // Another server instance may have changed the token.
+                if !agent_token_is_current(&state, machine_id, &token_hash).await {
+                    info!(machine_id = %machine_id, "agent token is no longer current");
                     break;
                 }
                 state.signaling.refresh_agent(&machine_id.to_string(), conn_id).await;
@@ -686,29 +787,105 @@ async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>, machin
         .await;
 
     if was_current {
-        if let Err(e) = sqlx::query("UPDATE machines SET online = false WHERE id = $1")
-            .bind(machine_id)
-            .execute(state.db.pool())
-            .await
-        {
-            error!(error = %e, "failed to mark machine as offline");
-        }
-        if let Err(e) = end_machine_sessions(&state, machine_id).await {
-            error!(error = %e, "failed to end machine sessions");
+        if let Err(e) = record_agent_gone(&state, machine_id, &token_hash).await {
+            error!(error = %e, "failed to mark machine as offline and end its sessions");
         }
     }
     drop(tearing_down);
 
     info!(machine_id = %machine_id, superseded = !was_current, "agent disconnected");
+    // `disconnect_agent` waits until the socket is no longer listed.
+    drop(socket);
+    drop(listed);
 }
 
-async fn validate_agent_token(token: &str, state: &AppState) -> Option<uuid::Uuid> {
-    let token_hash = crate::util::hash_token(token);
+/// Close a machine's agent connections that were made with the token that has
+/// this hash. Call after committing the change that revoked the token, which
+/// also has to record that the machine is offline.
+///
+/// Returns once the sockets are closed. Runs as its own task so that a caller who
+/// hangs up cannot leave it half done.
+pub async fn disconnect_agent(
+    state: Arc<AppState>,
+    machine_id: uuid::Uuid,
+    revoked_token_hash: String,
+) {
+    let task = tokio::spawn(async move {
+        // An agent that is registering right now either saw the change or is
+        // listed once this lock is free.
+        let tearing_down = state.signaling.agent_lifecycle.lock().await;
+        let sockets = state
+            .signaling
+            .sockets_using(machine_id, &revoked_token_hash);
+        for (conn_id, socket) in &sockets {
+            socket.stop.notify_one();
+            state
+                .signaling
+                .unregister_agent_if_current(&machine_id.to_string(), *conn_id)
+                .await;
+        }
+        // The sockets' own cleanup needs the lock.
+        drop(tearing_down);
+        for (_, mut socket) in sockets {
+            // Nothing is ever sent, so this ends when the socket is closed.
+            let _ = socket.open.changed().await;
+        }
+    });
+    if let Err(e) = task.await {
+        error!(error = %e, "failed to disconnect agent");
+    }
+}
 
+/// Record that the agent which used this token is gone. Does nothing once the
+/// token has changed: the rotation recorded it, and the machine may already have
+/// a new agent on another server instance. Hold `agent_lifecycle` while calling.
+async fn record_agent_gone(
+    state: &AppState,
+    machine_id: uuid::Uuid,
+    token_hash: &str,
+) -> sqlx::Result<()> {
+    // The update locks the machine, so its token cannot change before commit.
+    let mut tx = state.db.pool().begin().await?;
+    let current = sqlx::query(
+        "UPDATE machines SET online = false WHERE id = $1 AND registration_token_hash = $2",
+    )
+    .bind(machine_id)
+    .bind(token_hash)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if current {
+        end_machine_sessions(&mut *tx, machine_id).await?;
+    }
+    tx.commit().await
+}
+
+/// Whether the token an agent connected with still belongs to its machine. A
+/// database error counts as yes, so an outage does not drop every agent.
+async fn agent_token_is_current(
+    state: &AppState,
+    machine_id: uuid::Uuid,
+    token_hash: &str,
+) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM machines WHERE id = $1 AND registration_token_hash = $2)",
+    )
+    .bind(machine_id)
+    .bind(token_hash)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap_or_else(|e| {
+        warn!(error = %e, "failed to check agent token");
+        true
+    })
+}
+
+async fn validate_agent_token(token_hash: &str, state: &AppState) -> Option<uuid::Uuid> {
     let result = sqlx::query_as::<_, MachineIdRow>(
         "SELECT id FROM machines WHERE registration_token_hash = $1",
     )
-    .bind(&token_hash)
+    .bind(token_hash)
     .fetch_optional(state.db.pool())
     .await;
 
@@ -1096,7 +1273,10 @@ async fn mark_session_ended(state: &AppState, session_id: &str) -> anyhow::Resul
     Ok(())
 }
 
-async fn end_machine_sessions(state: &AppState, machine_id: uuid::Uuid) -> anyhow::Result<()> {
+pub(crate) async fn end_machine_sessions(
+    db: impl sqlx::PgExecutor<'_>,
+    machine_id: uuid::Uuid,
+) -> sqlx::Result<()> {
     sqlx::query(
         r#"
         UPDATE sessions
@@ -1109,7 +1289,7 @@ async fn end_machine_sessions(state: &AppState, machine_id: uuid::Uuid) -> anyho
         "#,
     )
     .bind(machine_id)
-    .execute(state.db.pool())
+    .execute(db)
     .await?;
     Ok(())
 }
@@ -1117,6 +1297,26 @@ async fn end_machine_sessions(state: &AppState, machine_id: uuid::Uuid) -> anyho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_revoked_token_selects_only_the_open_sockets_that_used_it() {
+        let signaling = SignalingState::new();
+        let (machine, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let replaced = signaling.list_socket(1, machine, "old".into());
+        let _current = signaling.list_socket(2, machine, "old".into());
+        let _new_token = signaling.list_socket(3, machine, "new".into());
+        let _elsewhere = signaling.list_socket(4, other, "old".into());
+        let selected = || {
+            let sockets = signaling.sockets_using(machine, "old");
+            let mut ids: Vec<u64> = sockets.into_iter().map(|(id, _)| id).collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        assert_eq!(selected(), [1, 2]);
+        drop(replaced);
+        assert_eq!(selected(), [2]);
+    }
 
     #[tokio::test]
     async fn a_full_queue_does_not_hold_up_other_machines() {
