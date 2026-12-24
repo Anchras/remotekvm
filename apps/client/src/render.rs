@@ -162,25 +162,27 @@ fn i420_to_pixels(data: &[u8], width: usize, height: usize) -> Result<Vec<Color3
     Ok(pixels)
 }
 
-/// Full-range BT.601. Each (U, V) sample covers two luma columns, so its
-/// contribution is rounded once per pair and the per-pixel work stays integer.
+/// Video-range BT.601 to full-range RGB: luma runs from 16 to 235 and chroma
+/// from 16 to 240, which is what the agents encode. Works in 16.16 fixed point.
+/// Each (U, V) sample covers two luma columns.
 fn write_yuv_row(out: &mut [Color32], luma: &[u8], chroma: impl Iterator<Item = (u8, u8)>) {
-    // Offsets are within ±228. Biasing them positive makes the cast round to
-    // the nearest integer without a libm call on targets lacking SSE4.1.
-    let round = |offset: f32| (offset + 512.5) as i32 - 512;
+    const Y: i32 = 76_309; // 255 / 219
+    const R_V: i32 = 104_597; // 1.402 * 255 / 224
+    const G_U: i32 = -25_675; // -0.344136 * 255 / 224
+    const G_V: i32 = -53_279; // -0.714136 * 255 / 224
+    const B_U: i32 = 132_201; // 1.772 * 255 / 224
+    const HALF: i32 = 1 << 15;
+
     for ((out, luma), (u, v)) in out.chunks_mut(2).zip(luma.chunks(2)).zip(chroma) {
-        let u = f32::from(u) - 128.0;
-        let v = f32::from(v) - 128.0;
-        let r = round(1.402 * v);
-        let g = round(-0.344_136 * u - 0.714_136 * v);
-        let b = round(1.772 * u);
+        let u = i32::from(u) - 128;
+        let v = i32::from(v) - 128;
+        let r = R_V * v + HALF;
+        let g = G_U * u + G_V * v + HALF;
+        let b = B_U * u + HALF;
         for (pixel, &y) in out.iter_mut().zip(luma) {
-            let y = i32::from(y);
-            *pixel = Color32::from_rgb(
-                (y + r).clamp(0, 255) as u8,
-                (y + g).clamp(0, 255) as u8,
-                (y + b).clamp(0, 255) as u8,
-            );
+            let y = Y * (i32::from(y) - 16);
+            let channel = |offset: i32| ((y + offset) >> 16).clamp(0, 255) as u8;
+            *pixel = Color32::from_rgb(channel(r), channel(g), channel(b));
         }
     }
 }
@@ -339,7 +341,9 @@ mod tests {
     #[test]
     fn yuv_conversion_matches_the_bt601_formula() {
         fn reference(y: u8, u: u8, v: u8) -> [u8; 4] {
-            let (y, u, v) = (y as f32, u as f32 - 128.0, v as f32 - 128.0);
+            let y = (y as f32 - 16.0) * 255.0 / 219.0;
+            let u = (u as f32 - 128.0) * 255.0 / 224.0;
+            let v = (v as f32 - 128.0) * 255.0 / 224.0;
             let channel = |value: f32| value.round().clamp(0.0, 255.0) as u8;
             [
                 channel(y + 1.402 * v),
@@ -361,6 +365,44 @@ mod tests {
                     assert!(close, "y={y} u={u} v={v}: got {got:?}, want {want:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn colours_encoded_by_the_windows_agent_come_back_unchanged() {
+        // The agent's `bgra_to_nv12`, for one flat colour.
+        fn encode([r, g, b]: [u8; 3]) -> [u8; 3] {
+            let (r, g, b) = (r as f32, g as f32, b as f32);
+            [
+                0.257 * r + 0.504 * g + 0.098 * b + 16.0,
+                -0.148 * r - 0.291 * g + 0.439 * b + 128.0,
+                0.439 * r - 0.368 * g - 0.071 * b + 128.0,
+            ]
+            .map(|value| value.round() as u8)
+        }
+
+        for colour in [
+            [0, 0, 0],
+            [255, 255, 255],
+            [128, 128, 128],
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [30, 144, 255],
+        ] {
+            let [y, u, v] = encode(colour);
+            let frame = DecodedVideoFrame {
+                width: 2,
+                height: 2,
+                format: VideoPixelFormat::Nv12,
+                pts: None,
+                data: Bytes::copy_from_slice(&[y, y, y, y, u, v]),
+            };
+            let shown = decoded_frame_to_rgba(&frame).unwrap();
+            let close = shown
+                .chunks_exact(4)
+                .all(|pixel| pixel.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 3));
+            assert!(close, "{colour:?} is shown as {:?}", &shown[..3]);
         }
     }
 
@@ -436,12 +478,12 @@ mod tests {
             height: 2,
             format: VideoPixelFormat::Nv12,
             pts: None,
-            data: Bytes::from_static(&[64, 128, 192, 255, 128, 128]),
+            data: Bytes::from_static(&[16, 126, 235, 255, 128, 128]),
         };
 
         assert_eq!(
             decoded_frame_to_rgba(&frame).unwrap(),
-            vec![64, 64, 64, 255, 128, 128, 128, 255, 192, 192, 192, 255, 255, 255, 255, 255,]
+            vec![0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255, 255, 255, 255, 255]
         );
     }
 
@@ -456,14 +498,14 @@ mod tests {
             format: VideoPixelFormat::Nv12,
             pts: None,
             // 6 luma bytes + one 4-byte neutral chroma row (2 chroma samples).
-            data: Bytes::from_static(&[0, 1, 2, 3, 4, 5, 128, 128, 128, 128]),
+            data: Bytes::from_static(&[16, 17, 18, 19, 20, 235, 128, 128, 128, 128]),
         };
 
-        // Neutral chroma => each pixel is its luma value as gray.
+        // Neutral chroma => gray, from black at 16 to white at 235.
         let rgba = decoded_frame_to_rgba(&frame).unwrap();
         assert_eq!(rgba.len(), 3 * 2 * 4);
         assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
-        assert_eq!(&rgba[20..24], &[5, 5, 5, 255]);
+        assert_eq!(&rgba[20..24], &[255, 255, 255, 255]);
     }
 
     #[test]
