@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -359,7 +359,6 @@ impl SessionAgents {
 
 struct SessionAgent {
     process: Handle,
-    thread: Handle,
     process_id: u32,
 }
 
@@ -418,9 +417,11 @@ fn spawn_session_agent(session_id: u32, config: &ServiceConfig) -> Result<Sessio
     let primary_token = duplicate_primary_token(user_token.raw())?;
     let environment = EnvironmentBlock::create(primary_token.raw())?;
 
-    let mut startup = STARTUPINFOW::default();
-    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    startup.lpDesktop = PWSTR(desktop.as_ptr() as *mut _);
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(desktop.as_ptr() as *mut _),
+        ..Default::default()
+    };
 
     let mut process_info = PROCESS_INFORMATION::default();
     let creation_flags =
@@ -443,9 +444,11 @@ fn spawn_session_agent(session_id: u32, config: &ServiceConfig) -> Result<Sessio
         .with_context(|| format!("create session agent in WTS session {session_id}"))?;
     }
 
+    // Only the process handle is needed from here on; close the thread's now.
+    drop(Handle::new(process_info.hThread));
+
     Ok(SessionAgent {
         process: Handle::new(process_info.hProcess),
-        thread: Handle::new(process_info.hThread),
         process_id: process_info.dwProcessId,
     })
 }
@@ -475,7 +478,7 @@ fn duplicate_primary_token(token: HANDLE) -> Result<Handle> {
     Ok(Handle::new(primary))
 }
 
-fn session_agent_command_line(exe: &PathBuf, config: &ServiceConfig) -> String {
+fn session_agent_command_line(exe: &Path, config: &ServiceConfig) -> String {
     let exe = exe.as_os_str().to_string_lossy();
     format!(
         "{} --server-url {} --token {}",

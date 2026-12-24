@@ -93,7 +93,6 @@ macro_rules! nvenc_call {
 /// means encoded packets are H.264 Annex-B samples suitable for webrtc-rs'
 /// H264 payloader.
 pub struct VideoEncoder {
-    config: EncoderConfig,
     bitrate_kbps: AtomicU32,
     force_keyframe: AtomicBool,
     sender: mpsc::Sender<EncodedFrame>,
@@ -156,7 +155,6 @@ impl VideoEncoder {
         Ok(Self {
             bitrate_kbps: AtomicU32::new(config.bitrate_kbps),
             force_keyframe: AtomicBool::new(true),
-            config,
             sender,
             backend,
         })
@@ -194,16 +192,8 @@ impl VideoEncoder {
         tracing::debug!("queued Windows encoder keyframe request");
     }
 
-    pub fn backend_kind(&self) -> EncoderBackendKind {
-        self.backend.kind()
-    }
-
     pub fn bitrate_kbps(&self) -> u32 {
         self.bitrate_kbps.load(Ordering::Acquire)
-    }
-
-    pub fn config(&self) -> &EncoderConfig {
-        &self.config
     }
 }
 
@@ -230,14 +220,14 @@ struct EncodeParams {
 }
 
 enum EncoderBackend {
-    Nvenc(NvencEncoder),
+    Nvenc(Box<NvencEncoder>),
     MediaFoundation(MediaFoundationEncoder),
 }
 
 impl EncoderBackend {
     fn select(config: &EncoderConfig) -> Result<Self> {
         match NvencEncoder::new(config) {
-            Ok(encoder) => return Ok(Self::Nvenc(encoder)),
+            Ok(encoder) => return Ok(Self::Nvenc(Box::new(encoder))),
             Err(error) => {
                 tracing::info!(%error, "NVENC backend unavailable; trying Media Foundation");
             }
@@ -1840,9 +1830,6 @@ fn validate_frame(frame: &crate::windows::capture::CapturedFrame) -> Result<()> 
     if frame.width % 2 != 0 || frame.height % 2 != 0 {
         anyhow::bail!("captured frame dimensions must be even for NV12 conversion");
     }
-    if frame.format != crate::windows::capture::PixelFormat::Bgra8 {
-        anyhow::bail!("Windows H.264 encoder currently expects BGRA capture frames");
-    }
     let expected_len = frame.width as usize * frame.height as usize * 4;
     if frame.data.len() != expected_len {
         anyhow::bail!(
@@ -1963,8 +1950,7 @@ fn encoded_buffer_size(config: &EncoderConfig) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows::capture::{CapturedFrame, PixelFormat};
-    use std::time::Instant;
+    use crate::windows::capture::CapturedFrame;
 
     #[test]
     fn converts_bgra_to_nv12() {
@@ -1974,8 +1960,6 @@ mod tests {
             ],
             width: 2,
             height: 2,
-            format: PixelFormat::Bgra8,
-            timestamp: Instant::now(),
         };
 
         let nv12 = bgra_to_nv12(&frame).unwrap();

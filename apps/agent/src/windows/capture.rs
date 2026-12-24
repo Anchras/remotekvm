@@ -76,23 +76,15 @@ struct CaptureConfig {
     fps: u32,
 }
 
+/// A captured desktop image, always packed 8-bit BGRA.
 pub struct CapturedFrame {
     pub data: Vec<u8>,
     pub width: u32,
     pub height: u32,
-    pub format: PixelFormat,
-    pub timestamp: Instant,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PixelFormat {
-    Bgra8,
-    Rgba8,
-    Nv12,
 }
 
 struct DxgiSession {
-    device: ID3D11Device,
+    _device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
@@ -235,7 +227,7 @@ impl DxgiSession {
         );
 
         Ok(Self {
-            device,
+            _device: device,
             context,
             duplication,
             staging,
@@ -332,8 +324,6 @@ fn copy_mapped_bgra(
         data,
         width,
         height,
-        format: PixelFormat::Bgra8,
-        timestamp: Instant::now(),
     })
 }
 
