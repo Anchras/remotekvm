@@ -1923,6 +1923,108 @@ async fn an_agent_that_cannot_be_marked_online_is_refused(pool: PgPool) {
     wait_for_disconnects(&pool).await;
 }
 
+#[sqlx::test]
+async fn a_rotation_waits_for_a_replaced_connection_too(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let state = build_state(pool.clone(), "http://unused".into());
+    let signaling = state.signaling.clone();
+    let srv = spawn(state).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
+
+    // The first agent does not read, so the server gets stuck sending to it.
+    let mut first = connect_agent(&srv, &token).await;
+    wait_for_registration(&signaling, &machine_id).await;
+    const QUEUED: usize = 10;
+    for _ in 0..QUEUED {
+        let offer = SignalingMessage::SignalingOffer {
+            session_id: String::new(),
+            offer: "x".repeat(4 << 20),
+        };
+        assert!(signaling.notify_agent(&machine_id, offer).await);
+    }
+    let mut second = connect_agent(&srv, &token).await;
+    // It has taken over once a message arrives there.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            signaling
+                .notify_agent(&machine_id, SignalingMessage::Heartbeat)
+                .await;
+            let next = tokio::time::timeout(Duration::from_millis(100), second.next()).await;
+            if matches!(next, Ok(Some(Ok(Message::Text(_))))) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the second connection should take over");
+
+    let rotation = tokio::spawn(
+        srv.http
+            .post(srv.url(&format!("/api/machines/{machine_id}/rotate-token")))
+            .bearer_auth(&jwt)
+            .send(),
+    );
+    wait_for_close(second).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !rotation.is_finished(),
+        "the first connection is still open"
+    );
+
+    let mut received = 0;
+    while let Ok(Some(Ok(message))) =
+        tokio::time::timeout(Duration::from_secs(5), first.next()).await
+    {
+        received += usize::from(message.is_text());
+    }
+    assert!(received < QUEUED, "queued messages must not be sent");
+    assert_eq!(rotation.await.unwrap().unwrap().status(), 200);
+    wait_for_disconnects(&pool).await;
+}
+
+#[sqlx::test]
+async fn a_token_cannot_change_halfway_through_cleanup(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let state = build_state(pool.clone(), "http://unused".into());
+    let signaling = state.signaling.clone();
+    let srv = spawn(state).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
+    let agent = connect_agent(&srv, &token).await;
+    wait_for_registration(&signaling, &machine_id).await;
+    insert_old_session(&pool, user, &machine_id, "active").await;
+
+    // Hold up the cleanup at the point where it ends the session.
+    let mut session_lock = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM sessions FOR UPDATE")
+        .execute(&mut *session_lock)
+        .await
+        .unwrap();
+    drop(agent);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cleanup should wait for the session");
+
+    let rotation = sqlx::query("SELECT id FROM machines FOR UPDATE NOWAIT")
+        .execute(&pool)
+        .await;
+    assert!(rotation.is_err(), "a rotation has to wait for the cleanup");
+    session_lock.rollback().await.unwrap();
+    wait_for_disconnects(&pool).await;
+}
+
 /// Insert a session that started two hours ago and return its id.
 async fn insert_old_session(pool: &PgPool, user: Uuid, machine_id: &str, status: &str) -> Uuid {
     sqlx::query_scalar(

@@ -30,24 +30,46 @@ const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(30);
 const MISSED_PINGS: u32 = 3;
 const REDIS_KEY_PREFIX: &str = "remotekvm:signaling";
 
-/// A registered agent socket.
-struct AgentEntry {
-    /// Unique per connection, so a reconnecting agent doesn't get torn down by
-    /// the old socket's cleanup.
-    conn_id: u64,
+/// A registered agent socket: its forward channel plus a unique connection id
+/// so a reconnecting agent doesn't get torn down by the old socket's cleanup.
+type AgentEntry = (u64, tokio::sync::mpsc::Sender<SignalingMessage>);
+
+/// An agent socket that is still open, whether or not messages go to it.
+#[derive(Clone)]
+struct AgentSocket {
+    machine_id: uuid::Uuid,
     /// Hash of the token the agent connected with.
     token_hash: String,
-    /// Forwards messages to the agent.
-    tx: tokio::sync::mpsc::Sender<SignalingMessage>,
     /// Tells the socket loop to stop at once, queued messages included.
-    evicted: Arc<tokio::sync::Notify>,
+    stop: Arc<tokio::sync::Notify>,
+    /// Closes along with the socket.
+    open: tokio::sync::watch::Receiver<()>,
+}
+
+type AgentSockets = Arc<std::sync::Mutex<HashMap<u64, AgentSocket>>>;
+
+/// Keeps a socket listed in [`SignalingState::agent_sockets`] until dropped.
+struct ListedSocket {
+    sockets: AgentSockets,
+    conn_id: u64,
+    stop: Arc<tokio::sync::Notify>,
+    _open: tokio::sync::watch::Sender<()>,
+}
+
+impl Drop for ListedSocket {
+    fn drop(&mut self) {
+        self.sockets.lock().unwrap().remove(&self.conn_id);
+    }
 }
 
 /// Shared state for WebSocket connections.
 #[derive(Clone)]
 pub struct SignalingState {
-    /// Map of machine_id -> connected agent
+    /// Map of machine_id -> (connection id, agent WebSocket sender)
     agents: Arc<RwLock<HashMap<String, AgentEntry>>>,
+    /// Map of connection id -> open agent socket. Unlike `agents`, it includes
+    /// sockets that a newer connection has replaced but that are not closed yet.
+    agent_sockets: AgentSockets,
     /// Map of session_id -> client WebSocket sender
     clients: Arc<RwLock<HashMap<String, tokio::sync::mpsc::Sender<SignalingMessage>>>>,
     /// Monotonic source of per-connection ids.
@@ -85,6 +107,7 @@ impl SignalingState {
     pub fn new() -> Self {
         Self {
             agents: Arc::new(RwLock::new(HashMap::new())),
+            agent_sockets: Arc::default(),
             clients: Arc::new(RwLock::new(HashMap::new())),
             next_conn_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             instance_id: format!("local-{}", uuid::Uuid::new_v4()),
@@ -204,17 +227,21 @@ impl SignalingState {
     pub async fn notify_agent(&self, machine_id: &str, msg: SignalingMessage) -> bool {
         let tx = {
             let agents = self.agents.read().await;
-            agents.get(machine_id).map(|agent| agent.tx.clone())
+            agents.get(machine_id).map(|(_, tx)| tx.clone())
         };
         relay(tx, msg).await
     }
 
-    async fn register_agent(&self, machine_id: &str, agent: AgentEntry) {
-        let conn_id = agent.conn_id;
-        self.agents
-            .write()
-            .await
-            .insert(machine_id.to_string(), agent);
+    async fn register_agent(
+        &self,
+        machine_id: &str,
+        conn_id: u64,
+        tx: tokio::sync::mpsc::Sender<SignalingMessage>,
+    ) {
+        {
+            let mut agents = self.agents.write().await;
+            agents.insert(machine_id.to_string(), (conn_id, tx));
+        }
 
         if let Some(redis) = &self.redis {
             if let Err(e) = redis.set_agent_online(machine_id, conn_id).await {
@@ -232,32 +259,61 @@ impl SignalingState {
     }
 
     async fn unregister_agent_if_current(&self, machine_id: &str, conn_id: u64) -> bool {
-        self.remove_agent_if(machine_id, |agent| agent.conn_id == conn_id)
-            .await
-            .is_some()
-    }
-
-    /// Remove the agent registered for `machine_id` if `remove` says so.
-    async fn remove_agent_if(
-        &self,
-        machine_id: &str,
-        remove: impl FnOnce(&AgentEntry) -> bool,
-    ) -> Option<AgentEntry> {
-        let agent = {
+        let was_current = {
             let mut agents = self.agents.write().await;
-            if !remove(agents.get(machine_id)?) {
-                return None;
+            match agents.get(machine_id) {
+                Some((id, _)) if *id == conn_id => {
+                    agents.remove(machine_id);
+                    true
+                }
+                _ => false,
             }
-            agents.remove(machine_id)?
         };
 
-        if let Some(redis) = &self.redis {
-            if let Err(e) = redis.clear_agent(machine_id, agent.conn_id).await {
-                warn!(error = %e, machine_id, "failed to clear agent presence from redis");
+        if was_current {
+            if let Some(redis) = &self.redis {
+                if let Err(e) = redis.clear_agent(machine_id, conn_id).await {
+                    warn!(error = %e, machine_id, "failed to clear agent presence from redis");
+                }
             }
         }
 
-        Some(agent)
+        was_current
+    }
+
+    fn list_socket(
+        &self,
+        conn_id: u64,
+        machine_id: uuid::Uuid,
+        token_hash: String,
+    ) -> ListedSocket {
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let (open_tx, open) = tokio::sync::watch::channel(());
+        let socket = AgentSocket {
+            machine_id,
+            token_hash,
+            stop: Arc::clone(&stop),
+            open,
+        };
+        self.agent_sockets.lock().unwrap().insert(conn_id, socket);
+        ListedSocket {
+            sockets: Arc::clone(&self.agent_sockets),
+            conn_id,
+            stop,
+            _open: open_tx,
+        }
+    }
+
+    /// The open agent sockets of a machine that connected with this token.
+    fn sockets_using(&self, machine_id: uuid::Uuid, token_hash: &str) -> Vec<(u64, AgentSocket)> {
+        let sockets = self.agent_sockets.lock().unwrap();
+        sockets
+            .iter()
+            .filter(|(_, socket)| {
+                socket.machine_id == machine_id && socket.token_hash == token_hash
+            })
+            .map(|(conn_id, socket)| (*conn_id, socket.clone()))
+            .collect()
     }
 
     pub async fn record_session_route(&self, session_id: &str, machine_id: &str, user_id: &str) {
@@ -612,7 +668,6 @@ async fn handle_agent_socket(
     // reconnected for the same machine while this one was tearing down.
     let conn_id = state.signaling.next_conn_id();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<SignalingMessage>(WS_CHANNEL_SIZE);
-    let evicted = Arc::new(tokio::sync::Notify::new());
     let connecting = state.signaling.agent_lifecycle.lock().await;
     // Mark machine as online, unless its token changed since it was validated.
     match sqlx::query(
@@ -639,25 +694,20 @@ async fn handle_agent_socket(
     }
     state
         .signaling
-        .register_agent(
-            &machine_id.to_string(),
-            AgentEntry {
-                conn_id,
-                token_hash: token_hash.clone(),
-                tx,
-                evicted: Arc::clone(&evicted),
-            },
-        )
+        .register_agent(&machine_id.to_string(), conn_id, tx)
         .await;
+    let listed = state
+        .signaling
+        .list_socket(conn_id, machine_id, token_hash.clone());
     drop(connecting);
     let mut keepalive = Keepalive::new(state.signaling.keepalive);
 
     // Main loop: read from socket and from the forward channel
     loop {
         tokio::select! {
-            // Checked first, so that nothing queued is sent after an eviction.
+            // Checked first, so that nothing queued is sent once told to stop.
             biased;
-            _ = evicted.notified() => {
+            _ = listed.stop.notified() => {
                 info!(machine_id = %machine_id, "agent token is no longer current");
                 break;
             }
@@ -727,21 +777,23 @@ async fn handle_agent_socket(
         .await;
 
     if was_current {
-        record_agent_gone(&state, machine_id, &token_hash).await;
+        if let Err(e) = record_agent_gone(&state, machine_id, &token_hash).await {
+            error!(error = %e, "failed to mark machine as offline and end its sessions");
+        }
     }
     drop(tearing_down);
 
     info!(machine_id = %machine_id, superseded = !was_current, "agent disconnected");
-    // `disconnect_agent` waits for the queue to close, so close the socket first.
+    // `disconnect_agent` waits until the socket is no longer listed.
     drop(socket);
-    drop(rx);
+    drop(listed);
 }
 
-/// Close a machine's agent connection if it was made with the token that has
+/// Close a machine's agent connections that were made with the token that has
 /// this hash. Call after committing the change that revoked the token, which
 /// also has to record that the machine is offline.
 ///
-/// Returns once the socket is closed. Runs as its own task so that a caller who
+/// Returns once the sockets are closed. Runs as its own task so that a caller who
 /// hangs up cannot leave it half done.
 pub async fn disconnect_agent(
     state: Arc<AppState>,
@@ -749,20 +801,24 @@ pub async fn disconnect_agent(
     revoked_token_hash: String,
 ) {
     let task = tokio::spawn(async move {
-        // An agent that is registering right now either saw the change or is in
-        // the table once this lock is free.
+        // An agent that is registering right now either saw the change or is
+        // listed once this lock is free.
         let tearing_down = state.signaling.agent_lifecycle.lock().await;
-        let agent = state
+        let sockets = state
             .signaling
-            .remove_agent_if(&machine_id.to_string(), |agent| {
-                agent.token_hash == revoked_token_hash
-            })
-            .await;
-        // The socket's own cleanup needs the lock.
+            .sockets_using(machine_id, &revoked_token_hash);
+        for (conn_id, socket) in &sockets {
+            socket.stop.notify_one();
+            state
+                .signaling
+                .unregister_agent_if_current(&machine_id.to_string(), *conn_id)
+                .await;
+        }
+        // The sockets' own cleanup needs the lock.
         drop(tearing_down);
-        if let Some(agent) = agent {
-            agent.evicted.notify_one();
-            agent.tx.closed().await;
+        for (_, mut socket) in sockets {
+            // Nothing is ever sent, so this ends when the socket is closed.
+            let _ = socket.open.changed().await;
         }
     });
     if let Err(e) = task.await {
@@ -773,22 +829,26 @@ pub async fn disconnect_agent(
 /// Record that the agent which used this token is gone. Does nothing once the
 /// token has changed: the rotation recorded it, and the machine may already have
 /// a new agent on another server instance. Hold `agent_lifecycle` while calling.
-async fn record_agent_gone(state: &AppState, machine_id: uuid::Uuid, token_hash: &str) {
-    match sqlx::query(
+async fn record_agent_gone(
+    state: &AppState,
+    machine_id: uuid::Uuid,
+    token_hash: &str,
+) -> sqlx::Result<()> {
+    // The update locks the machine, so its token cannot change before commit.
+    let mut tx = state.db.pool().begin().await?;
+    let current = sqlx::query(
         "UPDATE machines SET online = false WHERE id = $1 AND registration_token_hash = $2",
     )
     .bind(machine_id)
     .bind(token_hash)
-    .execute(state.db.pool())
-    .await
-    {
-        Ok(result) if result.rows_affected() == 0 => return,
-        Ok(_) => {}
-        Err(e) => error!(error = %e, "failed to mark machine as offline"),
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if current {
+        end_machine_sessions(&mut *tx, machine_id).await?;
     }
-    if let Err(e) = end_machine_sessions(state.db.pool(), machine_id).await {
-        error!(error = %e, "failed to end machine sessions");
-    }
+    tx.commit().await
 }
 
 /// Whether the token an agent connected with still belongs to its machine. A
@@ -1228,39 +1288,31 @@ pub(crate) async fn end_machine_sessions(
 mod tests {
     use super::*;
 
-    fn entry(conn_id: u64, tx: tokio::sync::mpsc::Sender<SignalingMessage>) -> AgentEntry {
-        AgentEntry {
-            conn_id,
-            token_hash: format!("token {conn_id}"),
-            tx,
-            evicted: Arc::default(),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_late_disconnect_spares_the_agent_with_the_new_token() {
+    #[test]
+    fn a_revoked_token_selects_only_the_open_sockets_that_used_it() {
         let signaling = SignalingState::new();
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        signaling.register_agent("box", entry(2, tx)).await;
+        let (machine, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let replaced = signaling.list_socket(1, machine, "old".into());
+        let _current = signaling.list_socket(2, machine, "old".into());
+        let _new_token = signaling.list_socket(3, machine, "new".into());
+        let _elsewhere = signaling.list_socket(4, other, "old".into());
+        let selected = || {
+            let sockets = signaling.sockets_using(machine, "old");
+            let mut ids: Vec<u64> = sockets.into_iter().map(|(id, _)| id).collect();
+            ids.sort_unstable();
+            ids
+        };
 
-        let used = |hash: &'static str| move |agent: &AgentEntry| agent.token_hash == hash;
-        assert!(signaling
-            .remove_agent_if("box", used("token 1"))
-            .await
-            .is_none());
-        assert!(signaling.is_agent_online("box").await);
-        assert!(signaling
-            .remove_agent_if("box", used("token 2"))
-            .await
-            .is_some());
-        assert!(!signaling.is_agent_online("box").await);
+        assert_eq!(selected(), [1, 2]);
+        drop(replaced);
+        assert_eq!(selected(), [2]);
     }
 
     #[tokio::test]
     async fn a_full_queue_does_not_hold_up_other_machines() {
         let signaling = SignalingState::new();
         let (tx, _unread) = tokio::sync::mpsc::channel(1);
-        signaling.register_agent("busy", entry(1, tx)).await;
+        signaling.register_agent("busy", 1, tx).await;
         assert!(
             signaling
                 .notify_agent("busy", SignalingMessage::Heartbeat)
@@ -1281,7 +1333,7 @@ mod tests {
 
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         tokio::time::timeout(Duration::from_secs(1), async {
-            signaling.register_agent("other", entry(2, tx)).await;
+            signaling.register_agent("other", 2, tx).await;
             assert!(signaling.is_agent_online("other").await);
         })
         .await
