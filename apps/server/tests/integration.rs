@@ -114,7 +114,12 @@ async fn spawn(state: Arc<AppState>) -> TestServer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     TestServer {
         addr,
@@ -1244,27 +1249,27 @@ async fn login_init_redirects_to_workos_authorize(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn auth_routes_are_rate_limited(pool: PgPool) {
+async fn auth_routes_are_rate_limited_per_client(pool: PgPool) {
     let srv = spawn(build_state(pool, "https://workos.test".into())).await;
     let client = no_redirect_client();
-
-    for _ in 0..30 {
-        let resp = client
+    let status = |forwarded: String, agent: String| {
+        let request = client
             .get(srv.url("/auth/login?redirect_uri=https://evil.example.com/steal"))
-            .header("x-forwarded-for", "203.0.113.10")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 400);
-    }
+            .header("x-forwarded-for", forwarded)
+            .header("user-agent", agent);
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
 
-    let resp = client
-        .get(srv.url("/auth/login?redirect_uri=https://evil.example.com/steal"))
-        .header("x-forwarded-for", "203.0.113.10")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 429);
+    // Only the last entry comes from the proxy. The rest is up to the client.
+    for i in 0..30 {
+        let forwarded = format!("192.0.2.{i}, 203.0.113.10");
+        assert_eq!(status(forwarded, format!("agent-{i}")).await, 400);
+    }
+    let forwarded = "192.0.2.99, 203.0.113.10".to_string();
+    assert_eq!(status(forwarded, "agent-99".into()).await, 429);
+
+    // Someone else behind the same proxy is not affected.
+    assert_eq!(status("203.0.113.11".into(), "agent-1".into()).await, 400);
 }
 
 #[sqlx::test]
