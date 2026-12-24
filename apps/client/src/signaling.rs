@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 
-use crate::media::{DecodedVideoFrame, MediaPipeline};
+use crate::media::{DecodedVideoFrame, FrameWaker, MediaPipeline};
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
@@ -60,10 +60,12 @@ impl Drop for ClientSession {
 ///
 /// `ws_base` is the server's WebSocket base (e.g. `ws://localhost:8080`);
 /// `jwt` is the session token; `session_id` comes from `POST /machines/:id/connect`.
+/// `on_video_frame` runs whenever a new frame is ready to be shown.
 pub async fn establish_session(
     ws_base: &str,
     jwt: &str,
     session_id: &str,
+    on_video_frame: FrameWaker,
 ) -> Result<ClientSession> {
     let token = url::form_urlencoded::byte_serialize(jwt.as_bytes()).collect::<String>();
     let url = format!("{}/client?token={}", ws_base.trim_end_matches('/'), token);
@@ -72,7 +74,7 @@ pub async fn establish_session(
         .context("failed to open client signaling websocket")?;
 
     let session = Arc::new(PeerSession::offerer().await?);
-    let media = MediaPipeline::new();
+    let media = MediaPipeline::new(on_video_frame);
     media.attach_to_session(&session);
 
     let (mut write, mut read) = ws.split();
@@ -267,7 +269,13 @@ mod tests {
         for pass in 1..=2 {
             let start = std::time::Instant::now();
             let id = api.connect_machine(&machine_id).await?.session_id;
-            let session = establish_session(&base.replace("http://", "ws://"), &token, &id).await?;
+            let session = establish_session(
+                &base.replace("http://", "ws://"),
+                &token,
+                &id,
+                Box::new(|| {}),
+            )
+            .await?;
             session
                 .send(&ChannelMessage::Control(ControlMessage::Hello {
                     protocol_version: PROTOCOL_VERSION,

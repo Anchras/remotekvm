@@ -76,12 +76,29 @@ pub trait AudioDecoder: Send + Sync + 'static {
     fn decode(&self, packet: EncodedMediaPacket) -> Result<Option<DecodedAudioFrame>>;
 }
 
-#[derive(Debug, Default)]
+/// Called from the media task whenever a new video frame can be shown.
+pub type FrameWaker = Box<dyn Fn() + Send + Sync>;
+
+/// Redraw the UI once per call. `Context::request_repaint` would draw twice, to
+/// let widgets settle, but any delay above zero draws once.
+pub fn repaint_waker(ctx: egui::Context) -> FrameWaker {
+    Box::new(move || ctx.request_repaint_after(Duration::from_nanos(1)))
+}
+
+#[derive(Default)]
 pub struct LatestVideoFrameSink {
     latest: Mutex<Option<DecodedVideoFrame>>,
+    waker: Option<FrameWaker>,
 }
 
 impl LatestVideoFrameSink {
+    pub fn new(waker: FrameWaker) -> Self {
+        Self {
+            latest: Mutex::default(),
+            waker: Some(waker),
+        }
+    }
+
     pub fn latest(&self) -> Option<DecodedVideoFrame> {
         self.latest.lock().ok().and_then(|frame| frame.clone())
     }
@@ -91,6 +108,9 @@ impl VideoFrameSink for LatestVideoFrameSink {
     fn on_video_frame(&self, frame: DecodedVideoFrame) {
         if let Ok(mut latest) = self.latest.lock() {
             *latest = Some(frame);
+        }
+        if let Some(wake) = &self.waker {
+            wake();
         }
     }
 }
@@ -583,17 +603,13 @@ pub struct MediaPipeline {
 }
 
 impl MediaPipeline {
-    pub fn new() -> Self {
+    pub fn new(waker: FrameWaker) -> Self {
         Self {
             video_decoder: platform::video_decoder(),
             audio_decoder: platform::audio_decoder(),
-            video_sink: Arc::new(LatestVideoFrameSink::default()),
+            video_sink: Arc::new(LatestVideoFrameSink::new(waker)),
             audio_sink: platform::audio_sink(),
         }
-    }
-
-    pub fn noop() -> Self {
-        Self::new()
     }
 
     pub fn latest_video_frame(&self) -> Option<DecodedVideoFrame> {
@@ -2079,6 +2095,36 @@ mod tests {
         });
 
         assert_eq!(sink.latest().unwrap().width, 2);
+    }
+
+    #[test]
+    fn a_new_video_frame_redraws_the_ui_once() {
+        let (woken, repaints) = std_mpsc::channel();
+        let ctx = egui::Context::default();
+        let draw = |ctx: &egui::Context| {
+            let output = ctx.run(egui::RawInput::default(), |_| {});
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        // egui draws a couple of frames at the start.
+        draw(&ctx);
+        draw(&ctx);
+        ctx.set_request_repaint_callback(move |info| {
+            let _ = woken.send(info.delay);
+        });
+
+        let sink = LatestVideoFrameSink::new(repaint_waker(ctx.clone()));
+        std::thread::spawn(move || {
+            sink.on_video_frame(DecodedVideoFrame {
+                width: 1,
+                height: 1,
+                format: VideoPixelFormat::Rgba8,
+                pts: None,
+                data: Bytes::from_static(&[1, 2, 3, 255]),
+            });
+        });
+        let delay = repaints.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(delay, Duration::ZERO);
+        assert_eq!(draw(&ctx), Duration::MAX, "drew the same frame again");
     }
 
     #[test]

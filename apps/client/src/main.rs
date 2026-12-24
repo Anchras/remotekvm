@@ -14,7 +14,7 @@ use egui_wgpu::ScreenDescriptor;
 use std::time::{Duration, Instant};
 use winit::{
     event::Event,
-    event_loop::{ControlFlow, EventLoop},
+    event_loop::{ControlFlow, EventLoopBuilder},
     window::WindowBuilder,
 };
 
@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
     let app_config = Config::from_env()?;
     let rt_handle = tokio::runtime::Handle::current();
 
-    let event_loop = EventLoop::new()?;
+    let event_loop = EventLoopBuilder::<RepaintRequest>::with_user_event().build()?;
     let window = std::sync::Arc::new(
         WindowBuilder::new()
             .with_title("RemoteKVM")
@@ -105,6 +105,16 @@ async fn main() -> Result<()> {
 
     // Initialize egui
     let egui_context = egui::Context::default();
+    // Repaints requested by other tasks, such as for a new video frame, have to
+    // wake the event loop.
+    let repaint_proxy = std::sync::Mutex::new(event_loop.create_proxy());
+    egui_context.set_request_repaint_callback(move |info| {
+        let now = Instant::now();
+        let _ = repaint_proxy.lock().unwrap().send_event(RepaintRequest {
+            made: now,
+            due: now.checked_add(info.delay),
+        });
+    });
     let mut egui_state = egui_winit::State::new(
         egui_context.clone(),
         egui::ViewportId::default(),
@@ -130,6 +140,7 @@ async fn main() -> Result<()> {
     // When egui wants the next frame. `None` waits for window events, so an
     // idle login screen or dashboard costs no CPU or GPU time.
     let mut next_repaint = Some(Instant::now());
+    let mut last_repaint = Instant::now();
 
     // Event loop
     event_loop.run(move |event, window_target| {
@@ -157,6 +168,7 @@ async fn main() -> Result<()> {
                         window_target.exit();
                     }
                     winit::event::WindowEvent::RedrawRequested => {
+                        last_repaint = Instant::now();
                         let delay = render_frame(
                             &window,
                             &surface,
@@ -173,6 +185,13 @@ async fn main() -> Result<()> {
                     _ => {}
                 }
             }
+            // A request made before the last repaint has been served by it.
+            Event::UserEvent(request) if request.made >= last_repaint => {
+                next_repaint = match (next_repaint, request.due) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
             Event::AboutToWait => {
                 if next_repaint.is_some_and(|at| at <= Instant::now()) {
                     next_repaint = None;
@@ -188,6 +207,13 @@ async fn main() -> Result<()> {
     })?;
 
     Ok(())
+}
+
+/// Sent to the event loop when something asks egui for a repaint.
+#[derive(Debug)]
+struct RepaintRequest {
+    made: Instant,
+    due: Option<Instant>,
 }
 
 /// Run egui for one frame and present it via wgpu. Returns how long egui can
