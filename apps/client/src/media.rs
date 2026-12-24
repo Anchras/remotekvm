@@ -11,13 +11,18 @@ use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use remotekvm_protocol::{ChannelMessage, ControlMessage};
 use remotekvm_transport::PeerSession;
+use tokio::time::Instant;
 use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+use webrtc::track::track_remote::TrackRemote;
+
+use crate::keyframe::KeyframeRequester;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoPixelFormat {
@@ -58,6 +63,18 @@ pub struct EncodedMediaPacket {
     pub sequence_number: u16,
     pub timestamp: u32,
     pub marker: bool,
+}
+
+impl From<rtp::packet::Packet> for EncodedMediaPacket {
+    fn from(packet: rtp::packet::Packet) -> Self {
+        Self {
+            payload: packet.payload,
+            payload_type: packet.header.payload_type,
+            sequence_number: packet.header.sequence_number,
+            timestamp: packet.header.timestamp,
+            marker: packet.header.marker,
+        }
+    }
 }
 
 pub trait VideoFrameSink: Send + Sync + 'static {
@@ -602,11 +619,15 @@ impl MediaPipeline {
 
     /// PeerSession already declares the receive tracks. Install the reader
     /// before negotiation so the first keyframe cannot race its registration.
-    pub fn attach_to_session(&self, session: &PeerSession) {
+    pub fn attach_to_session(&self, session: &Arc<PeerSession>) {
         let pc = session.peer_connection();
         let pipeline = self.clone();
+        // The peer connection owns this callback, so a strong reference back to
+        // the session would keep both alive for good.
+        let session = Arc::downgrade(session);
         pc.on_track(Box::new(move |track, _receiver, _transceiver| {
             let pipeline = pipeline.clone();
+            let session = session.clone();
             Box::pin(async move {
                 let kind = track.kind();
                 tracing::info!(
@@ -615,22 +636,62 @@ impl MediaPipeline {
                     stream_id = %track.stream_id(),
                     "remote media track attached"
                 );
+                if kind == RTPCodecType::Video {
+                    tokio::spawn(async move { pipeline.run_video(&track, &session).await });
+                    return;
+                }
                 tokio::spawn(async move {
                     while let Ok((packet, _)) = track.read_rtp().await {
-                        let encoded = EncodedMediaPacket {
-                            payload: packet.payload,
-                            payload_type: packet.header.payload_type,
-                            sequence_number: packet.header.sequence_number,
-                            timestamp: packet.header.timestamp,
-                            marker: packet.header.marker,
-                        };
-                        if let Err(e) = pipeline.handle_packet(kind, encoded) {
+                        if let Err(e) = pipeline.handle_packet(kind, packet.into()) {
                             tracing::warn!(error = %e, "media packet handling failed");
                         }
                     }
                 });
             })
         }));
+    }
+
+    /// Decode a video track, asking the host for a keyframe when the picture is
+    /// damaged.
+    async fn run_video(&self, track: &TrackRemote, session: &Weak<PeerSession>) {
+        let mut keyframes = KeyframeRequester::new();
+        loop {
+            // Kept across requests: a cancelled read could lose a packet.
+            let mut read = std::pin::pin!(track.read_rtp());
+            let packet = loop {
+                let request_at = keyframes.request_at();
+                tokio::select! {
+                    packet = &mut read => break packet,
+                    _ = tokio::time::sleep_until(request_at.unwrap_or_else(Instant::now)),
+                        if request_at.is_some() =>
+                    {
+                        keyframes.on_request(Instant::now());
+                        let Some(session) = session.upgrade() else { return };
+                        tracing::debug!("asking the host for a keyframe");
+                        let request = ChannelMessage::Control(ControlMessage::RequestKeyframe);
+                        if let Err(error) = session.send(&request).await {
+                            tracing::debug!(%error, "could not ask for a keyframe");
+                        }
+                    }
+                }
+            };
+            let Ok((packet, _)) = packet else { return };
+            let packet = EncodedMediaPacket::from(packet);
+            let in_order = keyframes.on_packet(
+                packet.sequence_number,
+                packet.timestamp,
+                packet.marker,
+                &packet.payload,
+                Instant::now(),
+            );
+            if !in_order {
+                continue;
+            }
+            if let Err(e) = self.handle_packet(RTPCodecType::Video, packet) {
+                tracing::warn!(error = %e, "media packet handling failed");
+                keyframes.mark_damaged();
+            }
+        }
     }
 
     fn handle_packet(&self, kind: RTPCodecType, packet: EncodedMediaPacket) -> Result<()> {
@@ -2010,7 +2071,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the libopus shared library"]
     async fn live_opus_round_trip() -> Result<()> {
-        let client = PeerSession::offerer().await?;
+        let client = Arc::new(PeerSession::offerer().await?);
         let agent = PeerSession::answerer().await?;
         let sink = Arc::new(BufferedAudioSink::default());
         let media = MediaPipeline {
@@ -2051,6 +2112,71 @@ mod tests {
         assert_eq!((frame.sample_rate_hz, frame.channels), (48_000, 2));
         assert_eq!(frame.data.len(), 960 * 2 * std::mem::size_of::<f32>());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_video_packet_makes_the_client_ask_for_a_keyframe() -> Result<()> {
+        use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+        use webrtc::track::track_local::TrackLocalWriter;
+
+        let client = Arc::new(PeerSession::offerer().await?);
+        let agent = PeerSession::answerer().await?;
+        let media = MediaPipeline {
+            video_decoder: Arc::new(NoopVideoDecoder),
+            video_sink: Arc::new(LatestVideoFrameSink::default()),
+            audio_decoder: Arc::new(NoopAudioDecoder),
+            audio_sink: Arc::new(BufferedAudioSink::default()),
+        };
+        media.attach_to_session(&client);
+        let track = Arc::new(TrackLocalStaticRTP::new(
+            webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability {
+                mime_type: webrtc::api::media_engine::MIME_TYPE_H264.to_owned(),
+                clock_rate: H264_RTP_CLOCK_HZ,
+                ..Default::default()
+            },
+            "video".to_owned(),
+            "test".to_owned(),
+        ));
+        agent.peer_connection().add_track(track.clone()).await?;
+        client.create_offer().await?;
+        agent
+            .accept_offer(&client.wait_ice_gathering().await?)
+            .await?;
+        client
+            .set_answer(&agent.wait_ice_gathering().await?)
+            .await?;
+        agent.wait_channel_open(Duration::from_secs(10)).await?;
+
+        let send = |sequence_number: u16, payload: &'static [u8]| {
+            let packet = rtp::packet::Packet {
+                header: rtp::header::Header {
+                    version: 2,
+                    marker: payload[0] != 24,
+                    sequence_number,
+                    timestamp: 3000,
+                    ..Default::default()
+                },
+                payload: Bytes::from_static(payload),
+            };
+            let track = track.clone();
+            async move { track.write_rtp(&packet).await }
+        };
+        let request = |wait| tokio::time::timeout(wait, agent.recv());
+
+        // Parameter sets, a keyframe and a frame that builds on it.
+        send(1, &[24, 0, 2, 0x67, 1, 0, 2, 0x68, 1]).await?;
+        send(2, &[0x65, 1]).await?;
+        send(3, &[0x41, 1]).await?;
+        assert!(request(Duration::from_secs(1)).await.is_err());
+
+        // Packet 4 is lost.
+        send(5, &[0x41, 1]).await?;
+        assert!(matches!(
+            request(Duration::from_secs(5)).await?,
+            Some(ChannelMessage::Control(ControlMessage::RequestKeyframe))
+        ));
+        client.close().await?;
+        agent.close().await
     }
 
     #[test]
