@@ -628,7 +628,11 @@ async fn handle_agent_socket(
             return;
         }
         Ok(_) => {}
-        Err(e) => error!(error = %e, "failed to mark machine as online"),
+        // Without an answer the token may have been revoked.
+        Err(e) => {
+            error!(error = %e, "failed to mark machine as online");
+            return;
+        }
     }
     state
         .signaling
