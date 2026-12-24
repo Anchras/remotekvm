@@ -8,6 +8,7 @@ use tokio::runtime::Handle;
 use crate::auth::{
     parse_deep_link, AuthFlow, DeepLink, LoopbackReceiver, TokenStore, DEEP_LINK_AUTH_URI,
 };
+use crate::media::FrameWaker;
 use crate::render::VideoTexture;
 use crate::server_client::{ApiClient, UserProfile};
 use crate::signaling::{establish_session, ClientSession};
@@ -15,8 +16,11 @@ use crate::signaling::{establish_session, ClientSession};
 /// How long we wait for the user to finish the browser login before giving up.
 const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// How often to look for the login result while the user is in the browser.
-const LOGIN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+/// How often to look for the result of a login or a connection attempt.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How often to look whether the remote session is still open.
+const SESSION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Application state machine.
 pub struct App {
@@ -97,7 +101,27 @@ impl App {
         use_deep_link_auth: bool,
         rt: Handle,
     ) -> Self {
-        let mut app = Self {
+        let mut app = Self::signed_out(server_url, api_url, ws_url, use_deep_link_auth, rt);
+
+        // Auto-resume if a session token is already stored in the OS keychain.
+        if let Ok(Some(token)) = TokenStore::load_token(&app.server_url) {
+            app.auth_token = Some(token.clone());
+            app.auth_rx = Some(app.spawn_fetch(token));
+            app.state = AppState::Authenticating;
+        }
+
+        app
+    }
+
+    /// The login screen, without looking for a stored session.
+    fn signed_out(
+        server_url: String,
+        api_url: String,
+        ws_url: String,
+        use_deep_link_auth: bool,
+        rt: Handle,
+    ) -> Self {
+        Self {
             state: AppState::Login,
             auth_token: None,
             user: None,
@@ -113,16 +137,7 @@ impl App {
             active_session: None,
             video_texture: VideoTexture::default(),
             remote_buttons: Vec::new(),
-        };
-
-        // Auto-resume if a session token is already stored in the OS keychain.
-        if let Ok(Some(token)) = TokenStore::load_token(&app.server_url) {
-            app.auth_token = Some(token.clone());
-            app.auth_rx = Some(app.spawn_fetch(token));
-            app.state = AppState::Authenticating;
         }
-
-        app
     }
 
     pub fn handle_deep_link_url(&mut self, raw_url: &str) {
@@ -221,7 +236,7 @@ impl App {
                 self.auth_rx = None;
                 self.auth_token = None;
             }
-            Err(TryRecvError::Empty) => ctx.request_repaint_after(LOGIN_POLL_INTERVAL),
+            Err(TryRecvError::Empty) => ctx.request_repaint_after(POLL_INTERVAL),
             Err(TryRecvError::Disconnected) => {
                 self.state = AppState::Error("login task ended unexpectedly".to_string());
                 self.auth_rx = None;
@@ -246,7 +261,7 @@ impl App {
                 self.state = AppState::Dashboard;
                 self.connect_rx = None;
             }
-            Err(TryRecvError::Empty) => ctx.request_repaint(),
+            Err(TryRecvError::Empty) => ctx.request_repaint_after(POLL_INTERVAL),
             Err(TryRecvError::Disconnected) => {
                 self.state = AppState::Dashboard;
                 self.connect_rx = None;
@@ -353,7 +368,7 @@ impl App {
         });
 
         if let Some(id) = connect_to {
-            self.connect_to(id);
+            self.connect_to(ctx, id);
         }
     }
 
@@ -414,8 +429,9 @@ impl App {
                 }
             });
         });
-        // Keep polling input promptly while connected.
-        ctx.request_repaint();
+        // New video frames and input ask for a repaint themselves. This one is
+        // for noticing that the session has closed.
+        ctx.request_repaint_after(SESSION_POLL_INTERVAL);
     }
 
     fn error_ui(&mut self, ctx: &Context, msg: String) {
@@ -501,7 +517,7 @@ impl App {
         self.state = AppState::Authenticating;
     }
 
-    fn connect_to(&mut self, machine_id: String) {
+    fn connect_to(&mut self, ctx: &Context, machine_id: String) {
         let Some(token) = self.auth_token.clone() else {
             self.state = AppState::Error("not authenticated".to_string());
             return;
@@ -509,10 +525,14 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let api_url = self.api_url.clone();
         let ws_url = self.ws_url.clone();
+        let ctx = ctx.clone();
         self.rt.spawn(async move {
             let mut client = ApiClient::new(&api_url);
             client.set_token(&token);
-            let msg = match connect_and_establish(&client, &ws_url, &token, &machine_id).await {
+            let on_video_frame = crate::media::repaint_waker(ctx);
+            let session =
+                connect_and_establish(&client, &ws_url, &token, &machine_id, on_video_frame).await;
+            let msg = match session {
                 Ok((session_id, session)) => ConnectMsg::Success {
                     session_id,
                     session: Arc::new(session),
@@ -631,9 +651,10 @@ async fn connect_and_establish(
     ws_url: &str,
     token: &str,
     machine_id: &str,
+    on_video_frame: FrameWaker,
 ) -> anyhow::Result<(String, ClientSession)> {
     let resp = client.connect_machine(machine_id).await?;
-    let session = establish_session(ws_url, token, &resp.session_id).await?;
+    let session = establish_session(ws_url, token, &resp.session_id, on_video_frame).await?;
     Ok((resp.session_id, session))
 }
 
@@ -796,4 +817,40 @@ fn machine_card(ui: &mut egui::Ui, machine: &MachineInfo) -> bool {
         }
     });
     clicked
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::*;
+
+    /// The delay until the next repaint when nothing happens.
+    fn idle_delay(state: AppState) -> std::time::Duration {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // Not `App::new`, which reads the user's real keychain.
+        let mut app = App::signed_out(
+            "http://unused.invalid".into(),
+            String::new(),
+            String::new(),
+            false,
+            rt.handle().clone(),
+        );
+        app.state = state;
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.connect_rx = Some(rx);
+        let ctx = Context::default();
+        // The first frames settle the layout.
+        let mut run = || ctx.run(egui::RawInput::default(), |ctx| app.ui(ctx));
+        run();
+        run();
+        run().viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    }
+
+    #[test]
+    fn a_connection_without_new_frames_repaints_a_few_times_a_second() {
+        for state in [AppState::Connected, AppState::Connecting] {
+            let delay = idle_delay(state);
+            // egui takes its predicted frame time off the requested delay.
+            assert!(delay >= POLL_INTERVAL / 2, "repaints after {delay:?}");
+        }
+    }
 }
