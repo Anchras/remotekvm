@@ -1347,7 +1347,7 @@ async fn reconnecting_agent_keeps_machine_online(pool: PgPool) {
     }
 
     // Agent A connects and becomes reachable.
-    let agent_a =
+    let mut agent_a =
         tokio_tungstenite::connect_async(srv.ws_url(&format!("/agent?token={reg_token}")))
             .await
             .unwrap()
@@ -1355,12 +1355,23 @@ async fn reconnecting_agent_keeps_machine_online(pool: PgPool) {
     assert!(connect_ok(&srv, &jwt, &machine_id).await);
 
     // Agent B connects for the same machine; A's slot is superseded and A's
-    // socket tears down. The machine must remain reachable via B.
+    // socket tears down. The machine must remain reachable via B, and A must
+    // learn why it was dropped so that it does not reconnect.
     let agent_b =
         tokio_tungstenite::connect_async(srv.ws_url(&format!("/agent?token={reg_token}")))
             .await
             .unwrap()
             .0;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Message::Close(frame) = agent_a.next().await.unwrap().unwrap() {
+                break frame.expect("the close should carry a reason");
+            }
+        }
+    })
+    .await
+    .expect("the replaced socket should be closed");
+    assert_eq!(u16::from(closed.code), 4001);
     drop(agent_a);
     tokio::time::sleep(Duration::from_millis(150)).await;
 

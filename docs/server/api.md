@@ -245,6 +245,10 @@ that is every 30 seconds. It closes a connection that
 has sent nothing, including pongs, for three intervals. Clients must keep reading
 the socket so that their WebSocket library can answer.
 
+A machine has one agent connection. When a second one registers with the same
+token, the server closes the first with code 4001. An agent should reconnect
+after any other loss, but not after that code.
+
 ### Agent Connection
 
 **URL:** `wss://server/agent`
