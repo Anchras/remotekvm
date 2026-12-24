@@ -1723,6 +1723,30 @@ async fn wait_for_online(pool: &PgPool, count: i64) {
     .expect("agents did not come online");
 }
 
+/// Wait until the agent can be reached, which is shortly after it is online.
+async fn wait_for_registration(signaling: &SignalingState, machine_id: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !signaling.is_agent_online(machine_id).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("agent did not register");
+}
+
+/// Make every update of `table` fail until the trigger `broken` is dropped.
+async fn break_updates(pool: &PgPool, table: &str) {
+    let sql = format!(
+        "CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'broken for a test'; END $$;
+         CREATE TRIGGER broken BEFORE UPDATE ON {table} EXECUTE FUNCTION fail()"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 /// Read until the server closes the socket.
 async fn wait_for_close(mut ws: ClientSocket) {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1792,7 +1816,7 @@ async fn deleting_a_machine_closes_its_agent_connection(pool: PgPool) {
     let srv = spawn(state).await;
     let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
     let agent = connect_agent(&srv, &token).await;
-    wait_for_online(&pool, 1).await;
+    wait_for_registration(&signaling, &machine_id).await;
 
     let delete = |jwt: String| {
         srv.http
@@ -1821,16 +1845,81 @@ async fn an_agent_whose_token_changed_elsewhere_is_closed_at_the_next_ping(pool:
     Arc::get_mut(&mut state).unwrap().signaling =
         SignalingState::new().with_keepalive(Duration::from_millis(200));
     let srv = spawn(state).await;
-    let (_, token) = register_machine(&srv, &jwt, "Box").await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
     let agent = connect_agent(&srv, &token).await;
     wait_for_online(&pool, 1).await;
 
-    // Another server instance rotated the token.
+    // Another server instance rotated the token, and an agent with the new one
+    // is already connected there and in use.
     sqlx::query("UPDATE machines SET registration_token_hash = 'other'")
         .execute(&pool)
         .await
         .unwrap();
+    let session = insert_old_session(&pool, user, &machine_id, "active").await;
     wait_for_close(agent).await;
+
+    let (online, status): (bool, String) = sqlx::query_as(
+        "SELECT m.online, s.status FROM sessions s JOIN machines m ON m.id = s.machine_id
+         WHERE s.id = $1",
+    )
+    .bind(session)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(online, "the new agent must stay online");
+    assert_eq!(status, "active", "its session must stay open");
+    pool.close().await;
+}
+
+#[sqlx::test]
+async fn a_rotation_that_cannot_end_sessions_changes_nothing(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let state = build_state(pool.clone(), "http://unused".into());
+    let signaling = state.signaling.clone();
+    let srv = spawn(state).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
+    let agent = connect_agent(&srv, &token).await;
+    wait_for_registration(&signaling, &machine_id).await;
+    insert_old_session(&pool, user, &machine_id, "active").await;
+    break_updates(&pool, "sessions").await;
+
+    let rotate = || {
+        srv.http
+            .post(srv.url(&format!("/api/machines/{machine_id}/rotate-token")))
+            .bearer_auth(&jwt)
+            .send()
+    };
+    assert_eq!(rotate().await.unwrap().status(), 500);
+    assert!(signaling.is_agent_online(&machine_id).await);
+    let revoked: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM machine_tokens WHERE revoked_at IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(revoked, 0, "the old token must keep working");
+
+    sqlx::raw_sql("DROP TRIGGER broken ON sessions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rotate().await.unwrap().status(), 200);
+    wait_for_close(agent).await;
+    wait_for_disconnects(&pool).await;
+}
+
+#[sqlx::test]
+async fn an_agent_that_cannot_be_marked_online_is_refused(pool: PgPool) {
+    let user = insert_user(&pool, "workos_owner", "owner@example.com").await;
+    let jwt = jwt_for(user, "owner@example.com");
+    let state = build_state(pool.clone(), "http://unused".into());
+    let signaling = state.signaling.clone();
+    let srv = spawn(state).await;
+    let (machine_id, token) = register_machine(&srv, &jwt, "Box").await;
+    break_updates(&pool, "machines").await;
+
+    wait_for_close(connect_agent(&srv, &token).await).await;
+    assert!(!signaling.is_agent_online(&machine_id).await);
     wait_for_disconnects(&pool).await;
 }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::auth::Claims;
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::websocket::disconnect_agent;
+use crate::websocket::{disconnect_agent, end_machine_sessions};
 
 /// GET /api/machines — List all machines accessible to the current user.
 pub async fn list_machines(
@@ -139,22 +139,24 @@ pub async fn rotate_token(
         .user_id()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 
-    // Verify ownership
-    let machine =
-        sqlx::query_as::<_, MachineIdRow>("SELECT id FROM machines WHERE id = $1 AND user_id = $2")
-            .bind(machine_id)
-            .bind(user_id)
-            .fetch_optional(state.db.pool())
-            .await?
-            .ok_or_else(|| ApiError::NotFound("Machine not found".to_string()))?;
-
     let mut tx = state.db.pool().begin().await?;
+
+    // Verify ownership. The lock makes concurrent rotations take turns, so that
+    // each one knows which token it replaces.
+    let old_token_hash = sqlx::query_scalar::<_, String>(
+        "SELECT registration_token_hash FROM machines WHERE id = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(machine_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::NotFound("Machine not found".to_string()))?;
 
     // Revoke old tokens
     sqlx::query(
         "UPDATE machine_tokens SET revoked_at = NOW() WHERE machine_id = $1 AND revoked_at IS NULL",
     )
-    .bind(machine.id)
+    .bind(machine_id)
     .execute(&mut *tx)
     .await?;
 
@@ -162,25 +164,27 @@ pub async fn rotate_token(
     let token = format!("rkvm_{}", uuid::Uuid::new_v4().to_string().replace("-", ""));
     let token_hash = crate::util::hash_token(&token);
 
-    // Update machine with new token
-    sqlx::query("UPDATE machines SET registration_token_hash = $1 WHERE id = $2")
+    // Update machine with new token. The agent that used the old one goes offline.
+    sqlx::query("UPDATE machines SET registration_token_hash = $1, online = false WHERE id = $2")
         .bind(&token_hash)
-        .bind(machine.id)
+        .bind(machine_id)
         .execute(&mut *tx)
         .await?;
 
     // Store new token in rotation history
     sqlx::query("INSERT INTO machine_tokens (machine_id, token_hash) VALUES ($1, $2)")
-        .bind(machine.id)
+        .bind(machine_id)
         .bind(&token_hash)
         .execute(&mut *tx)
         .await?;
 
+    end_machine_sessions(&mut *tx, machine_id).await?;
+
     tx.commit().await?;
-    disconnect_agent(Arc::clone(&state), machine.id).await;
+    disconnect_agent(Arc::clone(&state), machine_id, old_token_hash).await;
 
     Ok(Json(RegisterMachineResponse {
-        id: machine.id.to_string(),
+        id: machine_id.to_string(),
         registration_token: token,
     }))
 }
@@ -247,24 +251,20 @@ pub async fn delete_machine(
         .user_id()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 
-    let result = sqlx::query(
+    let token_hash = sqlx::query_scalar::<_, String>(
         r#"
         DELETE FROM machines
         WHERE id = $1 AND user_id = $2
+        RETURNING registration_token_hash
         "#,
     )
     .bind(machine_id)
     .bind(user_id)
-    .execute(state.db.pool())
-    .await?;
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| ApiError::NotFound("Machine not found or not owned by you".to_string()))?;
 
-    if result.rows_affected() == 0 {
-        return Err(ApiError::NotFound(
-            "Machine not found or not owned by you".to_string(),
-        ));
-    }
-
-    disconnect_agent(Arc::clone(&state), machine_id).await;
+    disconnect_agent(Arc::clone(&state), machine_id, token_hash).await;
 
     Ok(Json(serde_json::json!({"status": "deleted"})))
 }
