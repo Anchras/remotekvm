@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use webrtc::media::Sample;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
@@ -50,7 +50,6 @@ pub struct AudioPacket {
     pub sample_rate: u32,
     pub channels: u16,
     pub frames: u32,
-    pub timestamp: Instant,
 }
 
 impl AudioCapture {
@@ -95,16 +94,7 @@ impl AudioCapture {
 #[derive(Debug, Clone)]
 pub struct EncodedAudioPacket {
     pub data: Vec<u8>,
-    pub codec: AudioCodec,
-    pub sample_rate: u32,
-    pub channels: u16,
     pub duration: Duration,
-    pub timestamp: Instant,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioCodec {
-    Opus,
 }
 
 /// Opus encoder facade for WASAPI loopback audio.
@@ -115,7 +105,6 @@ pub enum AudioCodec {
 pub struct OpusEncoder {
     sample_rate: u32,
     channels: u16,
-    bitrate_kbps: u32,
     normalizer: AudioNormalizer,
     encoder: NativeOpusEncoder,
 }
@@ -161,7 +150,6 @@ impl OpusEncoder {
         Ok(Self {
             sample_rate,
             channels,
-            bitrate_kbps,
             normalizer: AudioNormalizer::new(sample_rate, channels),
             encoder,
         })
@@ -192,22 +180,10 @@ impl OpusEncoder {
                 .map_err(|error| anyhow::anyhow!("encode Opus frame: {error:?}"))?;
             encoded.push(EncodedAudioPacket {
                 data,
-                codec: AudioCodec::Opus,
-                sample_rate: OPUS_SAMPLE_RATE,
-                channels: OPUS_CHANNELS,
                 duration: OPUS_FRAME_DURATION,
-                timestamp: packet.timestamp,
             });
         }
         Ok(encoded)
-    }
-
-    pub fn codec(&self) -> AudioCodec {
-        AudioCodec::Opus
-    }
-
-    pub fn bitrate_kbps(&self) -> u32 {
-        self.bitrate_kbps
     }
 }
 
@@ -351,11 +327,6 @@ fn interleaved_to_stereo(samples: &[i16], channels: u16) -> Vec<i16> {
     }
 }
 
-fn resample_stereo_linear(stereo: &[i16], input_rate: u32, output_rate: u32) -> Vec<i16> {
-    let mut remainder = 0;
-    resample_stereo_linear_with_remainder(stereo, input_rate, output_rate, &mut remainder)
-}
-
 fn resample_stereo_linear_with_remainder(
     stereo: &[i16],
     input_rate: u32,
@@ -486,7 +457,6 @@ fn read_capture_packet(
         sample_rate: format.sample_rate,
         channels: format.channels,
         frames,
-        timestamp: Instant::now(),
     })
 }
 
@@ -674,22 +644,9 @@ impl Drop for AudioClientStopGuard<'_> {
     }
 }
 
-fn duration_from_frames(frames: u32, sample_rate: u32) -> Duration {
-    if frames == 0 || sample_rate == 0 {
-        OPUS_FRAME_DURATION
-    } else {
-        Duration::from_secs_f64(frames as f64 / sample_rate as f64)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn computes_audio_duration_from_frames() {
-        assert_eq!(duration_from_frames(960, 48_000), Duration::from_millis(20));
-    }
 
     #[test]
     fn normalizer_buffers_until_twenty_ms_opus_frame() {
@@ -699,7 +656,6 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             frames: 480,
-            timestamp: Instant::now(),
         };
 
         assert!(normalizer
@@ -719,7 +675,8 @@ mod tests {
         assert_eq!(stereo.len(), 882);
         assert_eq!(&stereo[..4], &[10, 10, 10, 10]);
 
-        let resampled = resample_stereo_linear(&stereo, 44_100, OPUS_SAMPLE_RATE);
+        let resampled =
+            resample_stereo_linear_with_remainder(&stereo, 44_100, OPUS_SAMPLE_RATE, &mut 0);
         assert_eq!(resampled.len(), 960);
     }
 
@@ -731,14 +688,10 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             frames: OPUS_FRAME_SAMPLES as u32,
-            timestamp: Instant::now(),
         };
 
         let encoded = encoder.encode(&packet).expect("encode silence");
         assert_eq!(encoded.len(), 1);
-        assert_eq!(encoded[0].codec, AudioCodec::Opus);
-        assert_eq!(encoded[0].sample_rate, OPUS_SAMPLE_RATE);
-        assert_eq!(encoded[0].channels, OPUS_CHANNELS);
         assert_eq!(encoded[0].duration, OPUS_FRAME_DURATION);
         assert!(!encoded[0].data.is_empty());
     }
