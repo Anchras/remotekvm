@@ -127,8 +127,8 @@ On macOS, the agent runs as a `launchd` background job (single process):
 ┌─────────────────────────────────────────────┐
 │       macOS Agent (launchd)                 │
 │  - ScreenCaptureKit capture                 │
-│  - VideoToolbox HEVC encode                 │
-│  - Core Audio capture                       │
+│  - VideoToolbox H.264 encode                │
+│  - System audio capture (ScreenCaptureKit)  │
 │  - WebRTC peer connection                     │
 │  - CGEventPost injection                    │
 └─────────────────────────────────────────────┘
@@ -204,7 +204,7 @@ Client:
 
 ```
 Host:
-  WASAPI/CoreAudio Loopback Capture
+  WASAPI Loopback / ScreenCaptureKit Capture
     → Opus Encode
       → WebRTC Audio Track
         → RTP → SRTP → UDP (P2P over Tailscale)

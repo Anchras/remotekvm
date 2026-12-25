@@ -6,12 +6,12 @@
 //
 // Platform support:
 //   - macOS: signaling + control channel + input injection work today; with
-//     `--features macos_v0`, ScreenCaptureKit/VideoToolbox publishes H.264
-//     samples to an advertised WebRTC video track.
+//     `--features macos_v0`, ScreenCaptureKit captures the screen and the
+//     system audio, sent as H.264 and Opus on the advertised WebRTC tracks.
 //   - Windows: DXGI capture, NVENC with a Media Foundation H.264 fallback,
 //     WASAPI audio, and SendInput are wired into the WebRTC session.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +24,9 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 
 #[cfg(target_os = "windows")]
 mod windows;
+
+#[cfg(any(target_os = "windows", all(target_os = "macos", feature = "macos_v0")))]
+mod audio;
 
 #[cfg(any(windows, test))]
 mod codec;
@@ -45,6 +48,9 @@ struct Args {
     /// Registration token for this machine.
     #[arg(long, env = "RKVM_REGISTRATION_TOKEN")]
     token: Option<String>,
+    /// File holding the registration token, used when no token is given.
+    #[arg(long, env = "RKVM_REGISTRATION_TOKEN_FILE")]
+    token_file: Option<std::path::PathBuf>,
     /// Run as a Windows service.
     #[arg(long)]
     service: bool,
@@ -63,6 +69,22 @@ struct Args {
     /// Fail a session when the platform video pipeline cannot start.
     #[arg(long, env = "RKVM_REQUIRE_VIDEO", default_value_t = false)]
     require_video: bool,
+}
+
+impl Args {
+    fn registration_token(&self) -> Result<String> {
+        if let Some(token) = &self.token {
+            return Ok(token.clone());
+        }
+        let path = self.token_file.as_ref().context(
+            "Registration token required (--token-file, --token or RKVM_REGISTRATION_TOKEN)",
+        )?;
+        let token = std::fs::read_to_string(path)
+            .with_context(|| format!("read the registration token from {}", path.display()))?;
+        let token = token.trim();
+        anyhow::ensure!(!token.is_empty(), "{} is empty", path.display());
+        Ok(token.to_owned())
+    }
 }
 
 #[tokio::main]
@@ -86,9 +108,7 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         if args.service {
-            let token = args.token.clone().ok_or_else(|| {
-                anyhow::anyhow!("Registration token required (--token or RKVM_REGISTRATION_TOKEN)")
-            })?;
+            let token = args.registration_token()?;
             return windows::service::run_service(windows::service::ServiceConfig::new(
                 args.server_url.clone(),
                 token,
@@ -112,9 +132,7 @@ async fn run_standalone(args: Args) -> Result<()> {
         "agent starting"
     );
 
-    let token = args.token.clone().ok_or_else(|| {
-        anyhow::anyhow!("Registration token required (--token or RKVM_REGISTRATION_TOKEN)")
-    })?;
+    let token = args.registration_token()?;
 
     let mut backoff = reconnect::Backoff::default();
     let mut has_connected = false;
@@ -171,15 +189,31 @@ async fn run_standalone(args: Args) -> Result<()> {
     }
 }
 
-/// Run `task` to its end, or return `None` when the user presses Ctrl+C.
+/// Run `task` to its end, or return `None` when asked to stop.
 async fn unless_interrupted<T>(task: impl std::future::Future<Output = T>) -> Option<T> {
     tokio::select! {
         output = task => Some(output),
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("Ctrl+C received, shutting down");
+        _ = stop_signal() => {
+            tracing::info!("stop signal received, shutting down");
             None
         }
     }
+}
+
+/// Wait for Ctrl+C, or for the SIGTERM that launchd stops a job with.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 enum Ended {
@@ -243,7 +277,7 @@ async fn run_session(
     // capturing. Otherwise WebRTC silently drops the initial SPS/PPS and IDR.
     #[cfg(any(target_os = "windows", all(target_os = "macos", feature = "macos_v0")))]
     let video_track = add_video_track(&session).await?;
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", all(target_os = "macos", feature = "macos_v0")))]
     let audio_track = session.add_opus_track().await?;
     session.accept_offer(&request.offer).await?;
 
@@ -259,8 +293,13 @@ async fn run_session(
         return Err(error);
     }
 
+    #[cfg(target_os = "windows")]
+    let started = start_platform_video(video_track, &args).await;
+    // ScreenCaptureKit delivers the system audio on the same stream.
+    #[cfg(all(target_os = "macos", feature = "macos_v0"))]
+    let started = start_platform_video(video_track, audio_track, &args).await;
     #[cfg(any(target_os = "windows", all(target_os = "macos", feature = "macos_v0")))]
-    let video_pipeline = match start_platform_video(video_track, &args).await {
+    let video_pipeline = match started {
         Ok(pipeline) => pipeline,
         Err(error) => {
             session.close().await?;
@@ -328,7 +367,6 @@ async fn run_session(
 
 #[cfg(any(target_os = "windows", all(target_os = "macos", feature = "macos_v0")))]
 async fn add_video_track(session: &PeerSession) -> Result<Arc<TrackLocalStaticSample>> {
-    use anyhow::Context;
     use webrtc::api::media_engine::MIME_TYPE_H264;
     use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
     use webrtc::rtp_transceiver::{RTCPFeedback, TYPE_RTCP_FB_NACK};
@@ -363,6 +401,7 @@ async fn add_video_track(session: &PeerSession) -> Result<Arc<TrackLocalStaticSa
 #[cfg(all(target_os = "macos", feature = "macos_v0"))]
 async fn start_platform_video(
     track: Arc<TrackLocalStaticSample>,
+    audio_track: Arc<TrackLocalStaticSample>,
     args: &Args,
 ) -> Result<Option<macos::VideoPipeline>> {
     let config = macos::VideoConfig {
@@ -372,7 +411,7 @@ async fn start_platform_video(
         bitrate_kbps: args.bitrate_kbps,
     };
 
-    match macos::VideoPipeline::start(track, config).await {
+    match macos::VideoPipeline::start(track, audio_track, config).await {
         Ok(pipeline) => Ok(Some(pipeline)),
         Err(e) if args.require_video => Err(e),
         Err(e) => {
@@ -411,7 +450,7 @@ async fn start_platform_video(
 async fn start_platform_audio(
     track: Arc<TrackLocalStaticSample>,
 ) -> Result<Option<windows::audio::AudioPipeline>> {
-    match windows::audio::AudioPipeline::start(track, 64).await {
+    match windows::audio::AudioPipeline::start(track, audio::BITRATE_KBPS).await {
         Ok(pipeline) => Ok(pipeline),
         Err(error) => {
             tracing::warn!(%error, "Windows audio pipeline unavailable; continuing without audio");
@@ -470,6 +509,22 @@ mod tests {
             .await
             .expect("the agent should exit")
             .unwrap()
+    }
+
+    #[test]
+    fn reads_the_token_from_a_file_unless_one_is_given() {
+        let path = std::env::temp_dir().join(format!("rkvm-token-{}", std::process::id()));
+        let file = path.to_str().unwrap();
+        let token = |args: &[&str]| {
+            Args::parse_from([&["agent", "--token-file", file], args].concat()).registration_token()
+        };
+        assert!(token(&[]).is_err());
+        std::fs::write(&path, "from-file\n").unwrap();
+        assert_eq!(token(&[]).unwrap(), "from-file");
+        assert_eq!(token(&["--token", "given"]).unwrap(), "given");
+        std::fs::write(&path, "\n").unwrap();
+        assert!(token(&[]).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[tokio::test]

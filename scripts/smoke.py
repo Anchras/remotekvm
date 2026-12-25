@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Exercise a real macOS screen stream twice. No external accounts or saved tokens."""
+"""Exercise a real macOS screen and sound stream twice. No external accounts or saved tokens."""
 import base64
 import contextlib
 import hashlib
 import http.client
 import http.server
 import json
+import math
 import os
 from pathlib import Path
 import secrets
 import signal
 import socket
+import struct
 import subprocess as sp
 import tempfile
 import threading
 import time
 import uuid
+import wave
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
@@ -57,6 +60,17 @@ def postgres():
         raise TimeoutError("Postgres did not start")
     finally:
         run("docker", "stop", pg)
+
+
+def write_tone(path):
+    """Two minutes of a faint 1 kHz tone, which the client test listens for."""
+    second = b"".join(struct.pack("<hh", value, value) for value in (
+        round(328 * math.sin(math.tau * 1000 * i / 48000)) for i in range(48000)))
+    with wave.open(str(path), "wb") as tone:
+        tone.setnchannels(2)
+        tone.setsampwidth(2)
+        tone.setframerate(48000)
+        tone.writeframes(second * 120)
 
 
 def b64(data):
@@ -177,7 +191,8 @@ def main():
         mock.issuer = mock.base + "/account"
         mock.callback = base + "/auth/anchras/callback"
         mock.secret = secrets.token_hex(24)
-        mock.private = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "issuer.pem"
+        scratch = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        mock.private = scratch / "issuer.pem"
         run("openssl", "genrsa", "-out", mock.private, "2048")
         mock.modulus = int(run("openssl", "rsa", "-in", mock.private, "-noout", "-modulus").split("=")[1], 16)
         mock.subject = str(uuid.uuid4())
@@ -216,6 +231,8 @@ def main():
             time.sleep(.125)
         else:
             raise TimeoutError("Agent did not register")
+        write_tone(scratch / "tone.wav")
+        stack.enter_context(process("afplay", str(scratch / "tone.wav")))
         sp.run(["cargo", "test", "--locked", "--workspace", "--all-features", "--bins", "live_",
                 "--", "--ignored", "--nocapture"], check=True, timeout=100,
                env={**os.environ, "RKVM_SMOKE_SERVER": base, "RKVM_SMOKE_MACHINE": machine["id"],

@@ -629,6 +629,18 @@ impl MediaPipeline {
         }
     }
 
+    /// Collect the sound instead of playing it. A test with the agent on the
+    /// same machine would otherwise have it capture its own sound again.
+    #[cfg(test)]
+    pub fn with_audio_sink(audio_sink: Arc<dyn AudioFrameSink>) -> Self {
+        Self {
+            video_decoder: platform::video_decoder(),
+            audio_decoder: platform::audio_decoder(),
+            video_sink: Arc::new(LatestVideoFrameSink::default()),
+            audio_sink,
+        }
+    }
+
     pub fn latest_video_frame(&self) -> Option<DecodedVideoFrame> {
         self.video_sink.latest()
     }

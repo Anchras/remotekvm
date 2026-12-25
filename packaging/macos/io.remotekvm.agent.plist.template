@@ -1,16 +1,19 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- packaging/macos/agent.sh fills in the values that start with __. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>io.remotekvm.agent</string>
+  <string>__LABEL__</string>
 
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/remotekvm-agent</string>
+    <string>__AGENT__</string>
     <string>--server-url</string>
     <string>__SERVER_URL__</string>
+    <string>--token-file</string>
+    <string>__TOKEN_FILE__</string>
     <string>--width</string>
     <string>1920</string>
     <string>--height</string>
@@ -23,23 +26,32 @@
 
   <key>EnvironmentVariables</key>
   <dict>
-    <key>RKVM_REGISTRATION_TOKEN</key>
-    <string>__REGISTRATION_TOKEN__</string>
     <key>RUST_LOG</key>
-    <string>info,remotekvm_agent=debug</string>
+    <string>info</string>
   </dict>
+
+  <!-- Capture and input need the logged-in desktop session. -->
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <!-- Keeps macOS from slowing the stream down as background work. -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
 
   <key>RunAtLoad</key>
   <true/>
+  <!-- The agent exits cleanly when another agent takes over this machine.
+       Only a failure starts it again, at most twice a minute. -->
   <key>KeepAlive</key>
   <dict>
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
 
   <key>StandardOutPath</key>
-  <string>/tmp/remotekvm-agent.out.log</string>
+  <string>__LOG__</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/remotekvm-agent.err.log</string>
+  <string>__LOG__</string>
 </dict>
 </plist>

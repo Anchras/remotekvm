@@ -2,6 +2,8 @@
 
 This document records the original plan. See [implementation status](STATUS.md) for current verification and remaining work.
 
+`[x]` is built and tested, `[~]` is built in part or not yet tested on real hardware, `[ ]` is open.
+
 ## Mission
 Build a centrally-hosted, multi-tenant SaaS for remote workstation access — a Parsec alternative optimized for productivity, not gaming.
 
@@ -35,41 +37,42 @@ _Status: complete and locally verified (27 automated tests). See [STATUS.md](STA
 ### Phase 1: Windows Agent Core (6–8 weeks)
 **Goal**: A Windows service that captures the desktop, encodes it, and streams over WebRTC.
 
-_Status: cross-platform WebRTC + control channel + signaling are done and tested
-(`transport::PeerSession`); Windows-native capture/encode/audio/service remain
-hardware-gated. See [STATUS.md](STATUS.md)._
+_Status: all of it is written and compiles, and CI runs its unit tests on
+Windows. Capture, encoding, audio, input and the service have not been tried on
+a real Windows desktop. See [STATUS.md](STATUS.md)._
 
-- [ ] Windows service architecture (service controller + session agent)
-- [ ] DXGI Desktop Duplication capture
-- [ ] NVENC hardware encoding (primary)
-- [ ] Media Foundation fallback (AMD/Intel)
-- [ ] WASAPI loopback audio capture → Opus
-- [x] WebRTC peer connection (DataChannel done + tested end-to-end through the relay; H.264 video track + Opus audio pending the capture pipeline)
-- [~] SendInput mouse/keyboard injection (macOS CGEventPost done; Windows SendInput pending)
-- [~] Control message handling (channel carries `ControlMessage`; bitrate/keyframe handlers pending the encoder)
+- [~] Windows service architecture (service controller + session agent)
+- [~] DXGI Desktop Duplication capture
+- [~] NVENC hardware encoding (primary)
+- [~] Media Foundation fallback (AMD/Intel)
+- [~] WASAPI loopback audio capture → Opus
+- [x] WebRTC peer connection (H.264 video, Opus audio and DataChannel, tested end-to-end with the macOS agent)
+- [~] SendInput mouse/keyboard injection
+- [~] Control message handling (keyframe requests on both platforms; bitrate changes on Windows only)
 
 ### Phase 2: Native Client + Decode/Render (6–8 weeks)
 **Goal**: A polished native app that can log in, see machines, and remote-control them.
 
-_Status: app shell + non-UI logic done and unit-tested; media pipeline pending. See [STATUS.md](STATUS.md)._
+_Status: works on macOS against the macOS agent. The Windows client has not been tried on a real desktop. See [STATUS.md](STATUS.md)._
 
 - [x] winit + wgpu + egui application framework (render loop fixed; egui buffers uploaded)
 - [x] OAuth2 login flow — loopback callback receiver + AuthKit URL + Keychain token store, all tested (browser leg needs live WorkOS)
 - [x] Machine dashboard / list view (backed by the real REST API client)
 - [x] Connection flow (request → WebRTC establishment) — `signaling::establish_session` negotiates the offer/answer through the relay and opens the control channel
-- [ ] Hardware video decode (Media Foundation on Win, VideoToolbox on macOS)
-- [ ] YUV→RGB wgpu shader pipeline
-- [ ] Audio playback (cpal + Opus decode)
+- [~] Hardware video decode (VideoToolbox on macOS tested; Media Foundation on Windows untested)
+- [~] YUV→RGB (converted on the CPU; no wgpu shader)
+- [~] Audio playback (Opus decode tested; playing it through cpal not tried between two machines)
 - [x] Input capture (egui events → InputEvent → DataChannel)
 - [x] Custom egui theming (dark slate/cyan)
 
 ### Phase 3: macOS Agent Polish + Cross-Platform (3–4 weeks)
 **Goal**: Refactor existing macOS code into agent architecture; client works on both platforms.
 
-- [ ] macOS agent as launchd background job
-- [~] Port existing ScreenCaptureKit + VideoToolbox code (capture/encode code exists; not yet fed into the WebRTC video track)
+- [~] macOS agent as launchd background job ([install script](docs/agent/macos-launchd.md); streaming under launchd not tried yet)
+- [x] Port existing ScreenCaptureKit + VideoToolbox code
+- [x] macOS system audio capture → Opus
 - [x] macOS input injection (CGEventPost) — mouse move/button/scroll + common keys
-- [ ] macOS client hardware decode (VideoToolbox)
+- [x] macOS client hardware decode (VideoToolbox)
 - [ ] Linux agent (PipeWire + VAAPI) — post-MVP
 
 ### Phase 4: Billing + Multi-Tenancy + Deploy (3–4 weeks)
@@ -83,8 +86,8 @@ Org management/RBAC are delegated to WorkOS (synced on login). See [STATUS.md](S
 - [x] Team creation and invitation flow — delegated to WorkOS Organizations (synced on login)
 - [x] Role-based access control (owner, admin, member) — WorkOS roles synced into `organization_members`
 - [x] Machine sharing within teams (org-scoped machine queries)
-- [ ] Fly.io / Hetzner deployment
-- [ ] TLS, reverse proxy, basic monitoring
+- [x] Deployment (on Anchras, see [production operations](docs/deploy/production.md))
+- [~] TLS, reverse proxy, basic monitoring (TLS and health checks done)
 - [ ] Usage tracking and quotas
 
 ---
