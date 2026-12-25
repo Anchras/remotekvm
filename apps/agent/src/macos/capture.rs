@@ -3,14 +3,15 @@
 // Owns an SCStream + delegate (FrameSink). The delegate is an NSObject subclass defined
 // via `define_class!`; on each captured CMSampleBuffer it pulls out the CVPixelBuffer
 // and PTS and synchronously calls Encoder::encode. That keeps capture → encode at one
-// hop on the same dispatch queue.
+// hop on the same dispatch queue. System audio arrives on a queue of its own, so a slow
+// frame does not hold it up.
 
 use anyhow::{anyhow, Result};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
+use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
@@ -18,8 +19,11 @@ use objc2_screen_capture_kit::{
     SCStreamOutput, SCStreamOutputType,
 };
 use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 
+use super::audio::pcm_packet;
 use super::encode::Encoder;
+use crate::audio::{AudioPacket, OPUS_CHANNELS, OPUS_SAMPLE_RATE};
 
 // kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ('420v') — NV12, what VideoToolbox prefers.
 const PIXEL_FORMAT_NV12_VIDEO_RANGE: u32 = 0x34323076;
@@ -41,7 +45,12 @@ pub struct Capturer {
 unsafe impl Send for Capturer {}
 
 impl Capturer {
-    pub async fn start(config: CapturerConfig, encoder: Arc<Encoder>) -> Result<Self> {
+    /// Capture the first display, and the system audio when `audio` is given.
+    pub async fn start(
+        config: CapturerConfig,
+        encoder: Arc<Encoder>,
+        audio: Option<mpsc::Sender<AudioPacket>>,
+    ) -> Result<Self> {
         let content = get_shareable_content().await?;
         let displays: Retained<NSArray<SCDisplay>> = unsafe { content.displays() };
         let display: Retained<SCDisplay> = displays.firstObject().ok_or_else(|| {
@@ -68,9 +77,19 @@ impl Capturer {
             stream_config.setShowsCursor(true);
             stream_config.setPixelFormat(PIXEL_FORMAT_NV12_VIDEO_RANGE);
         }
+        // ScreenCaptureKit captures audio from macOS 13 on.
+        let captures_audio =
+            audio.is_some() && stream_config.respondsToSelector(sel!(setCapturesAudio:));
+        if captures_audio {
+            unsafe {
+                stream_config.setCapturesAudio(true);
+                stream_config.setSampleRate(OPUS_SAMPLE_RATE as isize);
+                stream_config.setChannelCount(OPUS_CHANNELS as isize);
+            }
+        }
 
         let delegate: Retained<FrameSink> = {
-            let alloc = FrameSink::alloc().set_ivars(FrameSinkIvars { encoder });
+            let alloc = FrameSink::alloc().set_ivars(FrameSinkIvars { encoder, audio });
             unsafe { msg_send![super(alloc), init] }
         };
 
@@ -90,6 +109,19 @@ impl Capturer {
                     Some(&queue),
                 )
                 .map_err(|e| anyhow!("addStreamOutput failed: {:?}", e))?;
+        }
+        if captures_audio {
+            let queue = DispatchQueue::new("io.adant.remotekvm.audio", DispatchQueueAttr::SERIAL);
+            let added = unsafe {
+                stream.addStreamOutput_type_sampleHandlerQueue_error(
+                    proto,
+                    SCStreamOutputType::Audio,
+                    Some(&queue),
+                )
+            };
+            if let Err(error) = added {
+                tracing::warn!(?error, "macOS audio unavailable; continuing without audio");
+            }
         }
 
         let (tx, rx) = tokio::sync::oneshot::channel::<Option<Retained<NSError>>>();
@@ -210,6 +242,7 @@ mod tests {
                 fps: 15,
             },
             encoder,
+            None,
         )
         .await
         .expect("start ScreenCaptureKit capture");
@@ -253,6 +286,22 @@ mod tests {
 
 pub struct FrameSinkIvars {
     encoder: Arc<Encoder>,
+    audio: Option<mpsc::Sender<AudioPacket>>,
+}
+
+impl FrameSinkIvars {
+    fn on_audio(&self, sample_buffer: &CMSampleBuffer) {
+        let Some(audio) = &self.audio else { return };
+        match pcm_packet(sample_buffer) {
+            // Late sound is worth less than none, so a full queue drops it.
+            Ok(packet) => {
+                if let Err(mpsc::error::TrySendError::Full(_)) = audio.try_send(packet) {
+                    tracing::debug!("audio encoder is behind; dropped a packet");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "unusable audio from ScreenCaptureKit"),
+        }
+    }
 }
 
 define_class!(
@@ -270,6 +319,10 @@ define_class!(
             sample_buffer: &CMSampleBuffer,
             output_type: SCStreamOutputType,
         ) {
+            if output_type == SCStreamOutputType::Audio {
+                self.ivars().on_audio(sample_buffer);
+                return;
+            }
             if output_type != SCStreamOutputType::Screen {
                 return;
             }

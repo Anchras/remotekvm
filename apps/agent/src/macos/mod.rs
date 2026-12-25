@@ -1,5 +1,7 @@
 // macOS capture + encode pipeline.
 //
+// The same SCStream delivers the system audio, which goes out as Opus on its own track.
+//
 // Path: ScreenCaptureKit (SCStream) -> CVPixelBuffer -> VTCompressionSession (H.264) -> Annex B NALs.
 // Capture and encode share the SCStream sample-handler dispatch queue, so encode is invoked
 // synchronously on the capture callback — keeps end-to-end pipeline depth at one frame.
@@ -14,9 +16,11 @@ use webrtc::media::Sample;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 pub mod annex_b;
+pub mod audio;
 pub mod capture;
 pub mod encode;
 
+use crate::audio::{AudioPacket, OpusEncoder, BITRATE_KBPS, OPUS_CHANNELS, OPUS_SAMPLE_RATE};
 use capture::{Capturer, CapturerConfig};
 use encode::{EncodedFrame, Encoder, EncoderConfig};
 
@@ -32,15 +36,33 @@ pub struct VideoPipeline {
     capturer: Option<Capturer>,
     encoder: Arc<Encoder>,
     drain_task: JoinHandle<()>,
+    audio_task: Option<JoinHandle<()>>,
 }
 
+/// Captured audio that may wait for the encoder, in packets of about 20 ms.
+const AUDIO_QUEUE: usize = 16;
+
 impl VideoPipeline {
-    pub async fn start(track: Arc<TrackLocalStaticSample>, config: VideoConfig) -> Result<Self> {
+    pub async fn start(
+        track: Arc<TrackLocalStaticSample>,
+        audio_track: Arc<TrackLocalStaticSample>,
+        config: VideoConfig,
+    ) -> Result<Self> {
         if config.fps == 0 {
             anyhow::bail!("macOS video fps must be non-zero");
         }
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<EncodedFrame>();
+        let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<AudioPacket>(AUDIO_QUEUE);
+        // A session without sound is better than none.
+        let audio = match OpusEncoder::new(OPUS_SAMPLE_RATE, OPUS_CHANNELS, BITRATE_KBPS) {
+            Ok(opus) => Some((audio_tx, opus)),
+            Err(error) => {
+                tracing::warn!(%error, "macOS audio unavailable; continuing without audio");
+                None
+            }
+        };
+        let (audio_tx, opus) = audio.unzip();
         let (capturer, encoder) = tokio::task::spawn_blocking(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -61,6 +83,7 @@ impl VideoPipeline {
                         fps: config.fps,
                     },
                     encoder.clone(),
+                    audio_tx,
                 )
                 .await?;
                 Ok::<_, anyhow::Error>((capturer, encoder))
@@ -74,10 +97,14 @@ impl VideoPipeline {
             Duration::from_secs_f64(1.0 / config.fps as f64),
         ));
 
+        let audio_task =
+            opus.map(|opus| tokio::spawn(crate::audio::stream_opus(audio_rx, opus, audio_track)));
+
         Ok(Self {
             capturer: Some(capturer),
             encoder,
             drain_task,
+            audio_task,
         })
     }
 
@@ -86,11 +113,15 @@ impl VideoPipeline {
     }
 
     pub async fn stop(mut self) -> Result<()> {
-        if let Some(capturer) = self.capturer.take() {
-            stop_capturer(capturer).await?;
-        }
+        let stopped = match self.capturer.take() {
+            Some(capturer) => stop_capturer(capturer).await,
+            None => Ok(()),
+        };
         self.drain_task.abort();
-        Ok(())
+        if let Some(audio_task) = self.audio_task {
+            audio_task.abort();
+        }
+        stopped
     }
 }
 

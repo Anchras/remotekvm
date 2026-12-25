@@ -203,7 +203,7 @@ On macOS, we use a single-process architecture running as a `launchd` background
 │                                             │
 │  - ScreenCaptureKit capture                 │
 │  - VideoToolbox H.264 encode                │
-│  - Core Audio capture                       │
+│  - System audio capture, Opus encode        │
 │  - WebRTC peer connection                   │
 │  - CGEventPost injection                    │
 │  - WebSocket to SaaS server                 │
@@ -220,16 +220,20 @@ ScreenCaptureKit SCStream
     -> VideoToolbox VTCompressionSession (H.264 constrained baseline)
       -> Annex-B encoded frames
         -> WebRTC H.264 video track
+  -> PCM, 48 kHz stereo (macOS 13 or newer)
+    -> Opus, 64 kbps
+      -> WebRTC Opus audio track
 ```
 
 The pipeline is wired into the active `PeerSession` before answering the client
 offer. It advertises a browser-compatible H.264 WebRTC video track and writes
 VideoToolbox samples through `webrtc-rs`' H.264 payloader. If ScreenCaptureKit,
 VideoToolbox, or track setup fails, the agent continues control-only unless
-`--require-video` is set.
+`--require-video` is set. If only the audio cannot start, the session goes on
+without sound.
 
-See [macOS launchd Agent](macos-launchd.md) for the LaunchAgent template and
-Screen Recording / Accessibility permission workflow.
+See [macOS launchd Agent](macos-launchd.md) for installing the LaunchAgent and
+the Screen Recording / Accessibility permission workflow.
 
 ---
 

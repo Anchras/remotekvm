@@ -1,6 +1,6 @@
 # RemoteKVM status
 
-Updated 2026-12-19.
+Updated 2026-12-25.
 
 The [hosted coordination server](https://remotekvm.anchras.com/health)
 runs on Anchras with private PostgreSQL and Anchras account sign-in. The
@@ -29,10 +29,11 @@ temporary PostgreSQL 16 container, a local Anchras OpenID Connect test issuer, t
 server and a registered agent. It exercises the native client's OAuth callback,
 machine discovery, WebSocket signaling and WebRTC connection twice. Each session
 must receive a host-info reply, decode H.264 and render a frame offscreen with
-egui and wgpu. The server must report both sessions ended.
+egui and wgpu. It must also receive the sound of a faint 1 kHz tone that the
+script plays on this Mac. The server must report both sessions ended.
 
-The test streams the current screen locally. It saves no frames or login tokens
-and sends no OS input. A separate WebRTC connection carries a silent Opus packet
+The test streams the current screen and sound locally. It saves no frames, sound
+or login tokens, plays nothing but the tone and sends no OS input. A separate WebRTC connection carries a silent Opus packet
 to the client decoder and an in-memory sink. The script stops its processes and
 removes its database on exit.
 
@@ -42,7 +43,8 @@ removes its database on exit.
 | --- | --- | --- |
 | Video | ScreenCaptureKit → VideoToolbox H.264 → WebRTC → native macOS decoder → 1280×720 frame and offscreen render on both connections | Interactive desktop use, sustained frame rate and latency across machines |
 | Input | DataChannel input delivery through the signaling server and pointer coordinate mapping tests | OS event injection with Accessibility permission on macOS and SendInput on Windows |
-| Audio | Opus over WebRTC decoded to 48 kHz stereo PCM | Windows WASAPI capture through audible playback. The Mac agent currently sends video only |
+| Audio | macOS system audio → ScreenCaptureKit → Opus → WebRTC → 48 kHz stereo PCM in the native client on both connections | Audible playback between two machines, sound and picture in step, and Windows WASAPI capture |
+| macOS background job | Install, update, restart and removal of the [LaunchAgent](docs/agent/macos-launchd.md) with a stand-in program | The agent itself streaming under launchd with its own Screen Recording and Accessibility permissions, and a start at login |
 | Windows | x86-64 GNU client and agent cross-builds, including a release agent | DXGI, NVENC, Media Foundation, service and interactive session behavior on Windows |
 | Server | IPv4 and IPv6 HTTPS, Anchras sign-in and WSS relay, tenant isolation, PostgreSQL migrations, local WorkOS and Stripe tests | Production billing and two-machine connectivity over Tailscale |
 
@@ -63,8 +65,10 @@ For self-hosting, configure the [server environment](apps/server/.env.example)
 and register a machine. Set `RKVM_SERVER_URL` on the client to the HTTP(S)
 base URL. Supply the agent's registration token through `RKVM_REGISTRATION_TOKEN`
 and set `--server-url` to the corresponding WebSocket endpoint ending in
-`/agent`. Build the Mac agent with `--features macos_v0` and use
+`/agent`, or put it in a file and pass `--token-file`. Build the Mac agent with `--features macos_v0` and use
 `--require-video` to fail a session if capture cannot start.
+
+To keep the Mac agent running, [install it as a LaunchAgent](docs/agent/macos-launchd.md).
 
 See the [Anchras deployment guide](docs/deploy/production.md) for the hosted setup.
 The signaling relay currently keeps sockets in one process. Peers need direct

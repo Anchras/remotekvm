@@ -67,6 +67,16 @@ pub async fn establish_session(
     session_id: &str,
     on_video_frame: FrameWaker,
 ) -> Result<ClientSession> {
+    let media = MediaPipeline::new(on_video_frame);
+    establish_session_with(ws_base, jwt, session_id, media).await
+}
+
+async fn establish_session_with(
+    ws_base: &str,
+    jwt: &str,
+    session_id: &str,
+    media: MediaPipeline,
+) -> Result<ClientSession> {
     let token = url::form_urlencoded::byte_serialize(jwt.as_bytes()).collect::<String>();
     let url = format!("{}/client?token={}", ws_base.trim_end_matches('/'), token);
     let (ws, _) = connect_async(&url)
@@ -74,7 +84,6 @@ pub async fn establish_session(
         .context("failed to open client signaling websocket")?;
 
     let session = Arc::new(PeerSession::offerer().await?);
-    let media = MediaPipeline::new(on_video_frame);
     media.attach_to_session(&session);
 
     let (mut write, mut read) = ws.split();
@@ -211,8 +220,29 @@ async fn handle_signal(text: &str, session: &PeerSession) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::auth::{AuthFlow, LoopbackReceiver};
+    use crate::media::{BufferedAudioSink, DecodedAudioFrame};
     use crate::server_client::ApiClient;
     use remotekvm_protocol::{ControlMessage, PROTOCOL_VERSION};
+
+    /// The tone scripts/smoke.py plays, and one it does not.
+    const TONE_HZ: f32 = 1_000.0;
+    const OTHER_HZ: f32 = 1_370.0;
+
+    /// Strength of `hz` in the left channel (Goertzel), relative to full scale.
+    fn strength(frames: &[DecodedAudioFrame], hz: f32) -> f32 {
+        let left: Vec<f32> = frames
+            .iter()
+            .flat_map(|frame| frame.data.chunks_exact(8))
+            .map(|pair| f32::from_le_bytes(pair[..4].try_into().unwrap()))
+            .collect();
+        let coefficient = 2.0 * (std::f32::consts::TAU * hz / 48_000.0).cos();
+        let (mut last, mut before) = (0.0, 0.0);
+        for sample in &left {
+            (last, before) = (sample + coefficient * last - before, last);
+        }
+        let power = last * last + before * before - coefficient * last * before;
+        2.0 * power.max(0.0).sqrt() / left.len().max(1) as f32
+    }
 
     // scripts/smoke.py runs an isolated server, mock identity provider and agent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -269,11 +299,12 @@ mod tests {
         for pass in 1..=2 {
             let start = std::time::Instant::now();
             let id = api.connect_machine(&machine_id).await?.session_id;
-            let session = establish_session(
+            let sound = Arc::new(BufferedAudioSink::default());
+            let session = establish_session_with(
                 &base.replace("http://", "ws://"),
                 &token,
                 &id,
-                Box::new(|| {}),
+                MediaPipeline::with_audio_sink(sound.clone()),
             )
             .await?;
             session
@@ -320,6 +351,21 @@ mod tests {
                 frame.width,
                 frame.height,
                 start.elapsed()
+            );
+            let (tone, other) = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let frames = sound.drain();
+                    let heard = (strength(&frames, TONE_HZ), strength(&frames, OTHER_HZ));
+                    if heard.0 > 0.001 && heard.0 > heard.1 * 10.0 {
+                        break heard;
+                    }
+                }
+            })
+            .await
+            .context("the tone playing on the host did not arrive")?;
+            eprintln!(
+                "Session {pass} received the host's sound: tone {tone:.4}, beside it {other:.5}"
             );
             session.close().await?;
             tokio::time::sleep(Duration::from_millis(500)).await;

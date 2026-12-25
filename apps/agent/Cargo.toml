@@ -10,8 +10,9 @@ name = "remotekvm-agent"
 path = "src/main.rs"
 
 [features]
-# Opt-in macOS capture/encode pipeline (ScreenCaptureKit + VideoToolbox H.264).
-macos_v0 = []
+# Opt-in macOS capture/encode pipeline (ScreenCaptureKit, VideoToolbox H.264
+# and Opus).
+macos_v0 = ["dep:opus"]
 
 [dependencies]
 remotekvm-protocol = { workspace = true }
@@ -57,6 +58,7 @@ windows = { version = "0.58", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+opus = { version = "0.3.1", optional = true }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSError", "NSString", "NSArray"] }
 objc2-core-foundation = { version = "0.3", features = [
@@ -65,7 +67,9 @@ objc2-core-foundation = { version = "0.3", features = [
     "CFString",
     "CFNumber",
 ] }
+objc2-core-audio-types = { version = "0.3", features = ["CoreAudioBaseTypes"] }
 objc2-core-media = { version = "0.3", features = [
+    "objc2-core-audio-types",
     "CMBase",
     "CMTime",
     "CMSampleBuffer",
