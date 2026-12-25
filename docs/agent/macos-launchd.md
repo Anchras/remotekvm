@@ -7,8 +7,9 @@ therefore runs only while that user is logged in.
 
 ## Build
 
-Building needs CMake, or libopus and pkg-config (Homebrew packages `opus` and
-`pkgconf`).
+Building needs libopus and pkg-config (Homebrew packages `opus` and `pkgconf`).
+Without them, the build compiles Opus itself and needs CMake. With CMake 4 or
+newer, set `CMAKE_POLICY_VERSION_MINIMUM=3.5` for that.
 
 ```sh
 cargo build -p remotekvm-agent --release --features macos_v0
@@ -38,7 +39,7 @@ every login, and puts these files in your home folder:
 Then allow the program to capture and control the Mac, as described below.
 
 To update the agent, build it and run `install` again. The token is kept unless
-you give a new one. The size, frame rate and bitrate are in
+you give a new one. For another server, the script asks for that server's token. The size, frame rate and bitrate are in
 [the job's template](../../packaging/macos/io.remotekvm.agent.plist.template).
 
 ```sh

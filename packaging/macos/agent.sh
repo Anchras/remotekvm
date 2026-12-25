@@ -13,7 +13,7 @@ Usage:
 
 install reads the registration token from RKVM_REGISTRATION_TOKEN or asks for
 it. Running it again replaces the program and the settings, and keeps the token
-when no new one is given.
+when no new one is given and the server is the same.
 USAGE
 }
 
@@ -67,9 +67,13 @@ install_agent() {
     fail "--server-url must start with wss:// (or ws:// for a local server)"
   [[ -x $binary ]] || fail "no agent at $binary; build it first or pass --binary"
 
-  local token=${RKVM_REGISTRATION_TOKEN:-}
-  if [[ -z $token && ! -s $token_file ]]; then
-    [[ -t 0 ]] || fail "set RKVM_REGISTRATION_TOKEN to the machine's registration token"
+  # A token belongs to one server and must not reach another one.
+  local token=${RKVM_REGISTRATION_TOKEN:-} current_url=""
+  if [[ -s $token_file && -f $plist ]]; then
+    current_url=$(plutil -extract ProgramArguments.2 raw -o - "$plist" 2>/dev/null) || current_url=""
+  fi
+  if [[ -z $token && $current_url != "$server_url" ]]; then
+    [[ -t 0 ]] || fail "set RKVM_REGISTRATION_TOKEN to the machine's registration token on $server_url"
     read -rsp "Registration token: " token
     echo
     [[ -n $token ]] || fail "no registration token given"
@@ -77,14 +81,15 @@ install_agent() {
 
   mkdir -p "$support" "$(dirname "$plist")" "$(dirname "$log")"
   chmod 700 "$support"
-  stop
-  if [[ -n $token ]]; then
-    (umask 077 && printf '%s\n' "$token" >"$token_file")
-    chmod 600 "$token_file"
-  fi
+  # Everything is made ready before the running agent stops, so that a failure
+  # here leaves it running.
+  trap 'rm -f "$agent.new" "$token_file.new" "$plist.new"' EXIT
   # A new file, because macOS remembers the signature of the one it ran.
   install -m 755 "$binary" "$agent.new"
-  mv -f "$agent.new" "$agent"
+  if [[ -n $token ]]; then
+    rm -f "$token_file.new"
+    (umask 077 && printf '%s\n' "$token" >"$token_file.new")
+  fi
   (umask 077 && : >>"$log")
 
   cp "$here/io.remotekvm.agent.plist.template" "$plist.new"
@@ -95,9 +100,16 @@ install_agent() {
   plutil -replace StandardOutPath -string "$log" "$plist.new"
   plutil -replace StandardErrorPath -string "$log" "$plist.new"
   if grep -q '<string>__' "$plist.new"; then
-    rm -f "$plist.new"
     fail "the template has a placeholder this script does not fill in"
   fi
+
+  stop
+  if [[ -n $token ]]; then
+    # Without a job file, an interruption cannot pair the new token with the old server.
+    rm -f "$plist"
+    mv -f "$token_file.new" "$token_file"
+  fi
+  mv -f "$agent.new" "$agent"
   mv -f "$plist.new" "$plist"
 
   launchctl enable "$domain/$label"

@@ -16,7 +16,7 @@ use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamOutput, SCStreamOutputType,
+    SCStreamErrorCode, SCStreamErrorDomain, SCStreamOutput, SCStreamOutputType,
 };
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -57,10 +57,31 @@ impl Capturer {
             anyhow!("no displays available — is Screen Recording permission granted?")
         })?;
 
+        let mut audio = audio;
+        loop {
+            let capturer = Self::prepare(&display, &config, encoder.clone(), audio.clone())?;
+            match capturer.start_stream().await? {
+                None => return Ok(capturer),
+                Some(error) if audio.is_some() && is_audio_start_failure(&error) => {
+                    tracing::warn!(?error, "macOS audio unavailable; continuing without audio");
+                    audio = None;
+                }
+                Some(error) => return Err(anyhow!("startCapture failed: {:?}", error)),
+            }
+        }
+    }
+
+    /// Set up the stream without starting it.
+    fn prepare(
+        display: &SCDisplay,
+        config: &CapturerConfig,
+        encoder: Arc<Encoder>,
+        audio: Option<mpsc::Sender<AudioPacket>>,
+    ) -> Result<Self> {
         let filter: Retained<SCContentFilter> = unsafe {
             let alloc = SCContentFilter::alloc();
             let empty: Retained<NSArray<NSObject>> = NSArray::new();
-            msg_send![alloc, initWithDisplay: &*display, excludingWindows: &*empty]
+            msg_send![alloc, initWithDisplay: display, excludingWindows: &*empty]
         };
 
         let stream_config: Retained<SCStreamConfiguration> =
@@ -124,6 +145,14 @@ impl Capturer {
             }
         }
 
+        Ok(Self {
+            _delegate: delegate,
+            stream,
+        })
+    }
+
+    /// Start capturing, and return the error ScreenCaptureKit gives, if any.
+    async fn start_stream(&self) -> Result<Option<Retained<NSError>>> {
         let (tx, rx) = tokio::sync::oneshot::channel::<Option<Retained<NSError>>>();
         let tx_cell = Mutex::new(Some(tx));
         let block = RcBlock::new(move |err: *mut NSError| {
@@ -136,15 +165,8 @@ impl Capturer {
                 let _ = tx.send(retained);
             }
         });
-        unsafe { stream.startCaptureWithCompletionHandler(Some(&block)) };
-        if let Some(err) = rx.await? {
-            return Err(anyhow!("startCapture failed: {:?}", err));
-        }
-
-        Ok(Self {
-            _delegate: delegate,
-            stream,
-        })
+        unsafe { self.stream.startCaptureWithCompletionHandler(Some(&block)) };
+        Ok(rx.await?)
     }
 
     pub async fn stop(self) -> Result<()> {
@@ -166,6 +188,12 @@ impl Capturer {
         }
         Ok(())
     }
+}
+
+/// Whether only the audio kept the stream from starting.
+fn is_audio_start_failure(error: &NSError) -> bool {
+    error.code() == SCStreamErrorCode::FailedToStartAudioCapture.0
+        && *error.domain() == *unsafe { SCStreamErrorDomain }
 }
 
 async fn get_shareable_content() -> Result<Retained<SCShareableContent>> {
@@ -196,6 +224,18 @@ mod tests {
     use crate::macos::encode::{Encoder, EncoderConfig};
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn recognizes_only_a_failed_audio_start() {
+        let failure =
+            |code: SCStreamErrorCode| NSError::new(code.0, unsafe { SCStreamErrorDomain });
+        assert!(is_audio_start_failure(&failure(
+            SCStreamErrorCode::FailedToStartAudioCapture
+        )));
+        assert!(!is_audio_start_failure(&failure(
+            SCStreamErrorCode::UserDeclined
+        )));
+    }
 
     /// End-to-end on real hardware: ScreenCaptureKit captures the live display,
     /// VideoToolbox encodes H.264, and we confirm non-empty Annex-B frames arrive.
