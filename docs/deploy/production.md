@@ -2,9 +2,8 @@
 
 [RemoteKVM](https://remotekvm.anchras.com/health) runs as a
 [private catalog application](https://platform.anchras.com/catalog/customer/remotekvm)
-in the Anchras organization's default project. Its
-[deployment](https://platform.anchras.com/deployments/cb63b59c-b350-44b7-a97f-c4d0ef9ecbfe)
-runs the coordination server and PostgreSQL 17 together on `z8-pve`.
+in the Anchras organization's default project. Its deployment runs the
+coordination server and PostgreSQL 17 together on a target Anchras node.
 Anchras manages both containers, their private network, secret bindings and a
 retained 5 GiB volume for PostgreSQL. There is one server replica. Restarts
 interrupt active connections and discard pending sign-ins. On startup the
@@ -13,9 +12,11 @@ unless Redis is configured for several instances.
 
 The existing Anchras HTTPS front proxies the public hostname to the server's
 private tailnet service over the encrypted network. PostgreSQL has no public
-route. The [site fragment](../../deploy/anchras/remotekvm.caddy) uses the
-container's assigned service hostname. Recheck that name after replacement.
-Keep callback and WebSocket query strings out of logs.
+route. The [site fragment](../../deploy/anchras/remotekvm.caddy) reads the
+upstream `host:port` from `REMOTEKVM_UPSTREAM` (defaulting to
+`127.0.0.1:8080`). Point `REMOTEKVM_UPSTREAM` at the container's assigned
+service hostname and recheck that value after replacement. Keep callback and
+WebSocket query strings out of logs.
 
 ## Inspect the deployment
 
@@ -24,8 +25,8 @@ export ANCHRAS_PROFILE=remotekvm-prod ANCHRAS_PROJECT=default
 anchras whoami -o json
 anchras catalog customer show remotekvm -o json
 anchras deploy list --app remotekvm
-anchras deploy get cb63b59c-b350-44b7-a97f-c4d0ef9ecbfe -o json
-anchras container get --id bd2579b4-b5aa-4673-a59d-f6dd23aea602 -o json
+anchras deploy get <deployment-id> -o json
+anchras container get --id <container-id> -o json
 ```
 
 The container readiness check requests `/health` on port 8080. The deployment
@@ -34,7 +35,7 @@ and return HTTP 503 when the database is unavailable. PostgreSQL also has
 its own TCP check on port 5432.
 
 ```sh
-deployment=cb63b59c-b350-44b7-a97f-c4d0ef9ecbfe
+deployment=<deployment-id>
 anchras deploy check "$deployment" -o json
 ```
 
@@ -60,10 +61,9 @@ Use a platform operator signed in by passkey to verify
 `https://remotekvm.anchras.com/auth/anchras/callback`. The issuer is
 `https://platform.anchras.com/account`. Keep the same registration for upgrades.
 
-The catalog stores secret IDs. Populate these project secrets from the
-corresponding `anchras-prod: RemoteKVM` Vaultwarden items using
-`anchras secrets create --value-stdin`. Never include the values in source,
-build contexts, command arguments or deployment output.
+The catalog stores secret IDs. Populate these project secrets from your
+secrets manager using `anchras secrets create --value-stdin`. Never include
+the values in source, build contexts, command arguments or deployment output.
 
 | Anchras secret | Value |
 |---|---|
@@ -86,7 +86,7 @@ short tag `400ab10`. Keep placement on the node holding the image and volume.
 ```sh
 set -eu
 version=$(git rev-parse HEAD)
-python3 deploy/anchras/build.py --node z8-pve
+python3 deploy/anchras/build.py --node <node>
 app=$(mktemp -d)/remotekvm.json
 python3 deploy/anchras/catalog.py --project default --version "$version" \
   --image "localhost/remotekvm-server:$version" > "$app"
@@ -100,14 +100,14 @@ For a first installation only, run
 
 ```sh
 anchras catalog customer create --file "$app"
-anchras deploy remotekvm --instance z8-pve --runtime container --release remotekvm
+anchras deploy remotekvm --instance <node> --runtime container --release remotekvm
 ```
 
-Match the private service name in the Caddy fragment to the new container.
-Validate the full Caddy configuration before reloading the HTTPS front.
-The old Compose installation on `anchras-prod` is stopped with its old
-volume intact. Its database is stale. Never run both installations as
-writers or direct traffic to the old copy without synchronizing data.
+Set `REMOTEKVM_UPSTREAM` for the Caddy fragment to the new container's
+private service `host:port`, and validate the full Caddy configuration before
+reloading the HTTPS front. If migrating from an older Compose installation,
+keep it stopped and never run both installations as writers or direct traffic
+to an old copy without synchronizing data.
 
 ## Verify
 
