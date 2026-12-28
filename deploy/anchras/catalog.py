@@ -4,6 +4,8 @@ import json
 import subprocess
 import uuid
 
+POSTGRES = "docker.io/library/postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
+
 
 def anchras(*command):
     output = subprocess.check_output(["anchras", *command, "-o", "json"])
@@ -42,7 +44,7 @@ def main():
         "readiness": {"kind": "http", "port": 8080, "path": "/health"},
         "components": [{
             "name": "db",
-            "image": "docker.io/library/postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67",
+            "image": POSTGRES,
             "restartPolicy": "always",
             "env": {"POSTGRES_USER": "remotekvm", "POSTGRES_DB": "remotekvm"},
             "secretEnv": {"POSTGRES_PASSWORD": refs["remotekvm-db-password"]},

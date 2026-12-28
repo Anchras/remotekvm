@@ -110,6 +110,69 @@ reloading the HTTPS front. If migrating from an older Compose installation,
 keep it stopped and never run both installations as writers or direct traffic
 to an old copy without synchronizing data.
 
+## Back up the database
+
+A separate container, `remotekvm-backup`, writes a finished dump to its own
+volume every hour, reads it back and keeps the newest 48. Anchras copies that
+volume to a bucket on another machine every day and keeps each copy for 30
+days. The volume of the running database is never copied.
+
+It is not part of the catalog entry. An upgrade changes only the containers a
+deployment already has, so a new one in the entry would be left out without a
+message. Add it once per deployment, after the first installation:
+
+```sh
+anchras buckets create --node <other-node> --name remotekvm-backups --versioned=false
+python3 deploy/anchras/backup.py --project infrastructure \
+  --node <instance-uuid> --bucket <bucket-uuid>
+```
+
+It prints the command for the first copy, which otherwise waits 24 hours. Run
+it once the log of the container says `done`.
+
+The container is ready while its newest dump is less than three hours old. To
+see what it did and what was copied:
+
+```sh
+anchras container list
+anchras container logs <container-id>
+anchras backups plans
+anchras backups runs --plan-id <plan-id>
+```
+
+The dumps and the bucket are not encrypted. They hold accounts, machines and
+token hashes, so keep both on machines you control.
+
+To install a new `backup.sh`, delete the container and run `backup.py` again.
+The volume, its dumps and the plan stay.
+
+### Restore
+
+The dumps are in `/backups` of the backup container. Without them, first put
+back a copy from the bucket in an empty volume, on any machine:
+
+```sh
+anchras volumes create --node <node> --name remotekvm-restored --size 5GiB
+anchras backups restore <run-id> --mode restore --target-kind node-volume \
+  --node-volume remotekvm-restored --node <node>
+```
+
+Restore a dump beside the current database, then swap the names. The server
+always opens the one called `remotekvm`. Stop its container first
+(`docker stop` on the machine) and start it again afterwards. The commands run
+in the backup container, which already has the address and the password
+(`docker exec -it anchras-remotekvm-backup sh`):
+
+```sh
+psql -d postgres -c 'CREATE DATABASE restored TEMPLATE template0'
+pg_restore --exit-on-error --single-transaction -d restored /backups/remotekvm-<time>.dump
+psql -d postgres -c 'ALTER DATABASE remotekvm RENAME TO remotekvm_before' \
+  -c 'ALTER DATABASE restored RENAME TO remotekvm'
+```
+
+`deploy/anchras/backup_test.sh` does a dump, a restore and a comparison with
+throwaway containers. CI runs it on every change.
+
 ## Verify
 
 1. Check public `GET /health` for HTTP 200 and `dependencies.database = ok`.
