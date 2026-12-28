@@ -2,7 +2,8 @@
 
 [RemoteKVM](https://remotekvm.anchras.com/health) runs as a
 [private catalog application](https://platform.anchras.com/catalog/customer/remotekvm)
-in the Anchras organization's default project. Its deployment runs the
+in the project `infrastructure` of the organization `adant-io`. It moved there
+from the Anchras organization on 28 December 2026. Its deployment runs the
 coordination server and PostgreSQL 17 together on a target Anchras node.
 Anchras manages both containers, their private network, secret bindings and a
 retained 5 GiB volume for PostgreSQL. There is one server replica. Restarts
@@ -21,7 +22,7 @@ WebSocket query strings out of logs.
 ## Inspect the deployment
 
 ```sh
-export ANCHRAS_PROFILE=remotekvm-prod ANCHRAS_PROJECT=default
+export ANCHRAS_HOME=$HOME/.anchras-adant-io ANCHRAS_PROFILE=adant-io ANCHRAS_PROJECT=infrastructure
 anchras whoami -o json
 anchras catalog customer show remotekvm -o json
 anchras deploy list --app remotekvm
@@ -88,7 +89,7 @@ set -eu
 version=$(git rev-parse HEAD)
 python3 deploy/anchras/build.py --node <node>
 app=$(mktemp -d)/remotekvm.json
-python3 deploy/anchras/catalog.py --project default --version "$version" \
+python3 deploy/anchras/catalog.py --project infrastructure --version "$version" \
   --image "localhost/remotekvm-server:$version" > "$app"
 anchras catalog customer validate --file "$app"
 ```
