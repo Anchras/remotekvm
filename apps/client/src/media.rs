@@ -2010,8 +2010,7 @@ impl H264AccessUnitAssembler {
             }));
         }
 
-        if self.pending_annex_b.len().saturating_add(annex_b.len())
-            > MAX_PENDING_ACCESS_UNIT_BYTES
+        if self.pending_annex_b.len().saturating_add(annex_b.len()) > MAX_PENDING_ACCESS_UNIT_BYTES
         {
             // Resync: discard the oversized partial unit rather than let a peer
             // that never marks an access-unit boundary exhaust memory.

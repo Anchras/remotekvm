@@ -475,14 +475,13 @@ mod tests {
                 assert!(parsed.password().is_none(), "password in {candidate:?}");
                 assert!(parsed.fragment().is_none(), "fragment in {candidate:?}");
                 assert!(
-                    !candidate.contains('\\')
-                        && !candidate.bytes().any(|b| b <= 0x20 || b == 0x7f),
+                    !candidate.contains('\\') && !candidate.bytes().any(|b| b <= 0x20 || b == 0x7f),
                     "unsafe raw char in {candidate:?}"
                 );
                 let sep = if candidate.contains('?') { '&' } else { '?' };
                 let final_loc = format!("{candidate}{sep}token=jwt.payload.sig");
-                let final_url = reqwest::Url::parse(&final_loc)
-                    .expect("final redirect location must parse");
+                let final_url =
+                    reqwest::Url::parse(&final_loc).expect("final redirect location must parse");
                 assert!(
                     matches!(final_url.host_str(), Some("127.0.0.1" | "[::1]")),
                     "token exfiltration redirect for {candidate:?} -> {final_loc:?}"
