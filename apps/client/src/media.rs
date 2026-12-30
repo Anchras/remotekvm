@@ -1875,6 +1875,7 @@ struct H264AccessUnitAssembler {
     depacketizer: rtp::codecs::h264::H264Packet,
     pending_annex_b: Vec<u8>,
     pending_timestamp: Option<u32>,
+    pending_fua_bytes: usize,
 }
 
 /// Upper bound on a single in-flight access unit. A misbehaving or malicious
@@ -1883,9 +1884,99 @@ struct H264AccessUnitAssembler {
 /// 4K intra frame while bounding memory against adversarial input.
 const MAX_PENDING_ACCESS_UNIT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Validate an H.264 RTP payload (RFC 6184) before passing it to `rtp-0.11.0`'s
+/// `H264Packet::depacketize`.
+///
+/// Specifically guards against an upstream OOB panic in `rtp-0.11.0`
+/// (`codecs/h264/mod.rs:234`), where a STAP-A packet ending with a single
+/// trailing byte (e.g. `[24, 0, 0, 0]`) indexes `packet[curr_offset + 1]`
+/// out of bounds and aborts the client process (`panic = "abort"` in release).
+fn validate_h264_rtp_payload(payload: &[u8]) -> Result<()> {
+    if payload.is_empty() {
+        anyhow::bail!("H.264 RTP payload is empty");
+    }
+    let nalu_type = payload[0] & 0x1f;
+    match nalu_type {
+        1..=23 => Ok(()),
+        24 => {
+            if payload.len() < 3 {
+                anyhow::bail!("H.264 STAP-A payload too short ({} bytes)", payload.len());
+            }
+            // STAP-A: sequence of [u16 BE len][nalu bytes...]
+            let mut offset = 1usize;
+            while offset < payload.len() {
+                if payload.len() - offset < 2 {
+                    anyhow::bail!(
+                        "truncated STAP-A NAL length at offset {offset} (len {})",
+                        payload.len()
+                    );
+                }
+                let nalu_size = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
+                offset += 2;
+                if nalu_size == 0 {
+                    anyhow::bail!("zero-length NAL unit inside STAP-A packet");
+                }
+                let end = offset
+                    .checked_add(nalu_size)
+                    .ok_or_else(|| anyhow::anyhow!("STAP-A NAL length overflow"))?;
+                if end > payload.len() {
+                    anyhow::bail!(
+                        "truncated STAP-A NAL unit: declared {nalu_size} bytes, only {} remain",
+                        payload.len() - offset
+                    );
+                }
+                offset = end;
+            }
+            Ok(())
+        }
+        28 => {
+            if payload.len() < 3 {
+                anyhow::bail!("H.264 FU-A payload too short ({} bytes)", payload.len());
+            }
+            // FU-A: [fu_indicator][fu_header][fragment bytes (>=1)]
+            let fu_header = payload[1];
+            if (fu_header & 0xc0) == 0xc0 {
+                anyhow::bail!("invalid FU-A header: both S and E bits set");
+            }
+            Ok(())
+        }
+        other => anyhow::bail!("unsupported H.264 RTP NAL unit type {other}"),
+    }
+}
+
 impl H264AccessUnitAssembler {
     fn push_rtp(&mut self, packet: EncodedMediaPacket) -> Result<Option<H264AccessUnit>> {
         use rtp::packetizer::Depacketizer;
+
+        validate_h264_rtp_payload(&packet.payload)?;
+
+        // Bound upstream `rtp::codecs::h264::H264Packet::fua_buffer` so a peer
+        // sending endless FU-A packets with E=0 cannot bypass
+        // `MAX_PENDING_ACCESS_UNIT_BYTES` and exhaust client memory.
+        let nalu_type = packet.payload[0] & 0x1f;
+        if nalu_type == 28 {
+            let fu_header = packet.payload[1];
+            let is_start = (fu_header & 0x80) != 0;
+            let is_end = (fu_header & 0x40) != 0;
+            if is_start {
+                self.depacketizer = rtp::codecs::h264::H264Packet::default();
+                self.pending_fua_bytes = 0;
+            }
+            let frag_len = packet.payload.len().saturating_sub(2);
+            self.pending_fua_bytes = self.pending_fua_bytes.saturating_add(frag_len);
+            if self.pending_fua_bytes > MAX_PENDING_ACCESS_UNIT_BYTES {
+                self.depacketizer = rtp::codecs::h264::H264Packet::default();
+                self.pending_fua_bytes = 0;
+                self.pending_annex_b.clear();
+                self.pending_timestamp = None;
+                anyhow::bail!(
+                    "H.264 FU-A fragment exceeded {MAX_PENDING_ACCESS_UNIT_BYTES} bytes without end bit; resyncing"
+                );
+            }
+            if is_end {
+                self.pending_fua_bytes = 0;
+            }
+        }
 
         let annex_b = self
             .depacketizer
@@ -1900,6 +1991,12 @@ impl H264AccessUnitAssembler {
         } else if self.pending_timestamp != Some(packet.timestamp) {
             let timestamp = self.pending_timestamp.unwrap_or(packet.timestamp);
             let finished = std::mem::take(&mut self.pending_annex_b);
+            if annex_b.len() > MAX_PENDING_ACCESS_UNIT_BYTES {
+                self.pending_timestamp = None;
+                anyhow::bail!(
+                    "H.264 access unit exceeded {MAX_PENDING_ACCESS_UNIT_BYTES} bytes without a frame boundary; resyncing"
+                );
+            }
             self.pending_timestamp = Some(packet.timestamp);
             self.pending_annex_b.extend_from_slice(&annex_b);
             tracing::warn!(
@@ -1913,7 +2010,8 @@ impl H264AccessUnitAssembler {
             }));
         }
 
-        if self.pending_annex_b.len() + annex_b.len() > MAX_PENDING_ACCESS_UNIT_BYTES {
+        if self.pending_annex_b.len().saturating_add(annex_b.len()) > MAX_PENDING_ACCESS_UNIT_BYTES
+        {
             // Resync: discard the oversized partial unit rather than let a peer
             // that never marks an access-unit boundary exhaust memory.
             self.pending_annex_b.clear();
@@ -2412,5 +2510,151 @@ mod tests {
             copy_strided_video_image(&data, 1, 2, VideoPixelFormat::Bgra8, 5, false).unwrap();
 
         assert_eq!(compact, vec![1, 2, 3, 4, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn stap_a_trailing_byte_and_unbounded_fua_do_not_panic_or_oom() {
+        // 1- and 2-byte single NALUs (e.g., H.264 EOS / AUD) remain valid;
+        // empty payloads and <3-byte STAP-A / FU-A packets are rejected.
+        assert!(validate_h264_rtp_payload(&[0x0a]).is_ok());
+        assert!(validate_h264_rtp_payload(&[0x09, 0x10]).is_ok());
+        assert!(validate_h264_rtp_payload(&[]).is_err());
+        assert!(validate_h264_rtp_payload(&[24, 0]).is_err());
+        assert!(validate_h264_rtp_payload(&[28, 0x85]).is_err());
+
+        let mut assembler = H264AccessUnitAssembler::default();
+        // Regression for upstream rtp-0.11.0 OOB panic (`codecs/h264/mod.rs:234`):
+        // STAP-A with a single trailing byte after a unit boundary.
+        for bad in [
+            &[24u8, 0, 0, 0][..],
+            &[24u8, 0, 1, 0x67, 0x00][..],
+            &[24u8, 0, 2, 0x67, 0x01, 0x00][..],
+            &[28u8, 0xc5, 0x01][..], // FU-A with S=1 and E=1
+        ] {
+            let pkt = EncodedMediaPacket {
+                payload: Bytes::copy_from_slice(bad),
+                payload_type: 96,
+                sequence_number: 1,
+                timestamp: 90_000,
+                marker: true,
+            };
+            assert!(
+                assembler.push_rtp(pkt).is_err(),
+                "malformed RTP payload {bad:?} must be rejected without panicking"
+            );
+        }
+
+        // Regression for unbounded FU-A fua_buffer OOM bypass when E=0 is never set.
+        let mut chunk = vec![0x7c, 0x05]; // FU-A middle fragment (S=0, E=0)
+        chunk.resize(2 + 64 * 1024, 0xaa);
+        let chunk = Bytes::from(chunk);
+        let mut hit_limit = false;
+        for seq in 0..300u16 {
+            let pkt = EncodedMediaPacket {
+                payload: chunk.clone(),
+                payload_type: 96,
+                sequence_number: seq,
+                timestamp: 90_000,
+                marker: false,
+            };
+            if assembler.push_rtp(pkt).is_err() {
+                hit_limit = true;
+                break;
+            }
+        }
+        assert!(
+            hit_limit,
+            "unbounded FU-A fragments without E bit must hit MAX_PENDING_ACCESS_UNIT_BYTES"
+        );
+    }
+
+    #[test]
+    fn fuzz_rtp_depacketizer_and_annex_b_1500_adversarial_packets() {
+        let mut seed: u64 = 0xf00d_cafe_0123_4567;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut assembler = H264AccessUnitAssembler::default();
+        let mut decode_state = H264DecodeState::default();
+
+        for i in 0..1500u32 {
+            let payload: Vec<u8> = match i % 5 {
+                0 => {
+                    // Adversarial STAP-A: truncated, zero-len, overlapping lengths.
+                    let mut v = vec![24u8];
+                    let units = 1 + (next() as usize % 5);
+                    for _ in 0..units {
+                        let declared = (next() as u16) % 40;
+                        v.extend_from_slice(&declared.to_be_bytes());
+                        let actual = (next() as usize) % 20;
+                        for _ in 0..actual {
+                            v.push((next() & 0xff) as u8);
+                        }
+                    }
+                    v
+                }
+                1 => {
+                    // Adversarial FU-A: S/E/R combinations, short/long fragments.
+                    let len = (next() as usize) % 64;
+                    let mut v = Vec::with_capacity(len.max(1));
+                    v.push(0x7c); // FU-A
+                    for _ in 1..len {
+                        v.push((next() & 0xff) as u8);
+                    }
+                    v
+                }
+                2 => {
+                    // Valid-ish single NALUs (SPS, PPS, IDR, slice).
+                    let hdr = [0x67, 0x68, 0x65, 0x41, 0x00, 0x1f][(next() as usize) % 6];
+                    let len = 1 + (next() as usize % 24);
+                    let mut v = vec![hdr];
+                    for _ in 1..len {
+                        v.push((next() & 0xff) as u8);
+                    }
+                    v
+                }
+                3 => {
+                    // Annex-B start-code rich bytes directly fuzzed through annex_b parsers.
+                    let mut v = Vec::new();
+                    for _ in 0..(1 + (next() as usize % 6)) {
+                        if next() & 1 == 0 {
+                            v.extend_from_slice(&[0, 0, 0, 1]);
+                        } else {
+                            v.extend_from_slice(&[0, 0, 1]);
+                        }
+                        let n = (next() as usize) % 12;
+                        for _ in 0..n {
+                            v.push((next() & 0xff) as u8);
+                        }
+                    }
+                    v
+                }
+                _ => {
+                    let len = (next() as usize) % 64;
+                    (0..len).map(|_| (next() & 0xff) as u8).collect()
+                }
+            };
+
+            let bytes = Bytes::from(payload);
+            decode_state.observe_annex_b_sample(&bytes);
+            let _ = annex_b_to_avcc_sample(&bytes);
+
+            let pkt = EncodedMediaPacket {
+                payload: bytes,
+                payload_type: 96,
+                sequence_number: (i & 0xffff) as u16,
+                timestamp: if i % 7 == 0 { i * 3000 } else { (i / 7) * 3000 },
+                marker: (next() & 3) == 0,
+            };
+            if let Ok(Some(au)) = assembler.push_rtp(pkt) {
+                assert!(au.annex_b.len() <= MAX_PENDING_ACCESS_UNIT_BYTES);
+                decode_state.observe_annex_b_sample(&au.annex_b);
+                let _ = annex_b_to_avcc_sample(&au.annex_b);
+            }
+        }
     }
 }

@@ -1,6 +1,12 @@
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 0;
+
+/// Maximum wire message size accepted by [`decode`] (256 KiB). Prevents an
+/// untrusted peer from triggering multi-gigabyte allocations via forged
+/// bincode length prefixes.
+pub const MAX_WIRE_MESSAGE_BYTES: u64 = 256 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum InputEvent {
@@ -51,12 +57,24 @@ pub enum WireError {
     Bincode(#[from] bincode::Error),
 }
 
+fn wire_options() -> impl Options {
+    // Matches `bincode::serialize`'s wire format (little-endian fixed-size ints)
+    // while bounding deserialization allocations and rejecting trailing garbage.
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .with_limit(MAX_WIRE_MESSAGE_BYTES)
+}
+
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, WireError> {
-    Ok(bincode::serialize(value)?)
+    Ok(wire_options().serialize(value)?)
 }
 
 pub fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, WireError> {
-    Ok(bincode::deserialize(bytes)?)
+    if (bytes.len() as u64) > MAX_WIRE_MESSAGE_BYTES {
+        return Err(WireError::Bincode(Box::new(bincode::ErrorKind::SizeLimit)));
+    }
+    Ok(wire_options().deserialize(bytes)?)
 }
 
 #[cfg(test)]
@@ -123,5 +141,55 @@ mod tests {
         let l = encode(&MouseButton::Left).unwrap();
         let r = encode(&MouseButton::Right).unwrap();
         assert_ne!(l, r);
+    }
+
+    #[test]
+    fn decode_rejects_allocation_bomb_and_survives_1500_mutated_inputs() {
+        // ControlMessage::Hello (variant 0) + protocol_version=0 + client_name length = 4 GiB.
+        // Unbounded bincode::deserialize would attempt a 4 GiB Vec/String allocation and OOM/panic.
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(&0u32.to_le_bytes()); // ControlMessage::Hello discriminant
+        bomb.extend_from_slice(&0u32.to_le_bytes()); // protocol_version
+        bomb.extend_from_slice(&(u32::MAX as u64).to_le_bytes()); // 4 GiB string length
+        assert!(
+            decode::<ControlMessage>(&bomb).is_err(),
+            "allocation bomb must be rejected by size limit"
+        );
+
+        let mut channel_bomb = Vec::new();
+        channel_bomb.extend_from_slice(&1u32.to_le_bytes()); // ChannelMessage::Control
+        channel_bomb.extend_from_slice(&bomb);
+        assert!(decode::<ChannelMessage>(&channel_bomb).is_err());
+
+        // Deterministic PRNG fuzzing of decode across 1,500 adversarial byte payloads.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let valid_seed = encode(&ChannelMessage::Control(ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "fuzz".into(),
+        }))
+        .unwrap();
+        for i in 0..1500 {
+            let payload: Vec<u8> = if i % 3 == 0 {
+                let mut mutated = valid_seed.clone();
+                let flips = 1 + (next() as usize % 4);
+                for _ in 0..flips {
+                    let idx = next() as usize % mutated.len();
+                    mutated[idx] ^= (next() & 0xff) as u8;
+                }
+                mutated
+            } else {
+                let len = (next() as usize) % 96;
+                (0..len).map(|_| (next() & 0xff) as u8).collect()
+            };
+            let _ = decode::<ChannelMessage>(&payload);
+            let _ = decode::<ControlMessage>(&payload);
+            let _ = decode::<InputEvent>(&payload);
+        }
     }
 }
