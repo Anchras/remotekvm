@@ -84,44 +84,69 @@ impl LoopbackReceiver {
             .context("failed to set loopback listener non-blocking")?;
         let listener = TcpListener::from_std(self.listener)
             .context("failed to adopt loopback listener into the runtime")?;
-        let (stream, _) = tokio::time::timeout(timeout, listener.accept())
-            .await
-            .map_err(|_| anyhow!("timed out waiting for the login callback"))?
-            .context("failed to accept loopback connection")?;
-        handle_callback(stream).await
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline
+                .checked_duration_since(tokio::time::Instant::now())
+                .ok_or_else(|| anyhow!("timed out waiting for the login callback"))?;
+            let (stream, _) = tokio::time::timeout(remaining, listener.accept())
+                .await
+                .map_err(|_| anyhow!("timed out waiting for the login callback"))?
+                .context("failed to accept loopback connection")?;
+            match handle_callback(stream).await {
+                CallbackOutcome::Done(result) => return result,
+                CallbackOutcome::Ignored => continue,
+            }
+        }
     }
 }
 
-async fn handle_callback(mut stream: TcpStream) -> Result<String> {
-    // Read until we have the full request line. A single `read` may return only
-    // a partial line, so accumulate until we see a line terminator (or fill the
-    // buffer / hit EOF).
+enum CallbackOutcome {
+    Done(Result<String>),
+    Ignored,
+}
+
+async fn handle_callback(mut stream: TcpStream) -> CallbackOutcome {
+    // Bound per-connection read time so a stalled local connection cannot hang login.
     let mut buf = vec![0u8; 8192];
     let mut filled = 0;
-    loop {
-        let n = stream
-            .read(&mut buf[filled..])
-            .await
-            .context("failed to read callback request")?;
-        if n == 0 {
-            break; // EOF
+    let read_result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let n = stream
+                .read(&mut buf[filled..])
+                .await
+                .context("failed to read callback request")?;
+            if n == 0 {
+                break; // EOF
+            }
+            filled += n;
+            if buf[..filled].contains(&b'\n') || filled == buf.len() {
+                break;
+            }
         }
-        filled += n;
-        if buf[..filled].contains(&b'\n') || filled == buf.len() {
-            break;
-        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
+    if !matches!(read_result, Ok(Ok(()))) || filled == 0 {
+        return CallbackOutcome::Ignored;
     }
+
     let request = String::from_utf8_lossy(&buf[..filled]);
-    let request_line = request
-        .lines()
-        .next()
-        .ok_or_else(|| anyhow!("empty callback request"))?;
+    let Some(request_line) = request.lines().next() else {
+        return CallbackOutcome::Ignored;
+    };
 
     // `GET /callback?token=... HTTP/1.1`
-    let path = request_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| anyhow!("malformed callback request"))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let path = parts.next().unwrap_or_default();
+    let parsed_path = url::Url::parse(&format!("http://localhost{path}")).ok();
+    if method != "GET" || parsed_path.as_ref().map(|u| u.path()) != Some("/callback") {
+        let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(not_found.as_bytes()).await;
+        let _ = stream.flush().await;
+        return CallbackOutcome::Ignored;
+    }
 
     let result = extract_token(path);
 
@@ -143,7 +168,7 @@ async fn handle_callback(mut stream: TcpStream) -> Result<String> {
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.flush().await;
 
-    result
+    CallbackOutcome::Done(result)
 }
 
 /// Extract the `token` query parameter from a request path, surfacing any
@@ -358,6 +383,44 @@ mod tests {
             .unwrap();
         assert_eq!(token, "header.payload.sig");
         assert_eq!(fetch.await.unwrap(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn loopback_receiver_ignores_stray_requests_and_non_get_methods() {
+        let receiver = LoopbackReceiver::bind().unwrap();
+        let redirect = receiver.redirect_uri();
+        let base = redirect.trim_end_matches("/callback").to_string();
+
+        let drive = tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            let fav = client
+                .get(format!("{base}/favicon.ico"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(fav.status(), reqwest::StatusCode::NOT_FOUND);
+
+            let post = client
+                .post(format!("{redirect}?token=attacker.token"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(post.status(), reqwest::StatusCode::NOT_FOUND);
+
+            let ok = client
+                .get(format!("{redirect}?token=legit.jwt.token"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok.status(), reqwest::StatusCode::OK);
+        });
+
+        let token = receiver
+            .wait_for_token(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(token, "legit.jwt.token");
+        drive.await.unwrap();
     }
 
     #[tokio::test]

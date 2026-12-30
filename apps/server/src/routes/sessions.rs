@@ -143,14 +143,22 @@ async fn ensure_usage_quota(
         return Ok(());
     };
 
+    // Measure time overlapping the current calendar month so sessions started before
+    // month rollover still count toward this month's quota.
     let used_seconds: i64 = if let Some(org_id) = machine.organization_id {
         sqlx::query_scalar(
             r#"
-            SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (CASE WHEN s.status = 'pending' THEN s.started_at ELSE COALESCE(s.ended_at, NOW()) END - s.started_at)))::BIGINT, 0)
+            SELECT COALESCE(SUM(
+                GREATEST(0, EXTRACT(EPOCH FROM (
+                    CASE WHEN s.status = 'pending' THEN GREATEST(s.started_at, date_trunc('month', NOW()))
+                         ELSE COALESCE(s.ended_at, NOW()) END
+                    - GREATEST(s.started_at, date_trunc('month', NOW()))
+                )))
+            )::BIGINT, 0)
             FROM sessions s
             JOIN machines m ON m.id = s.machine_id
             WHERE m.organization_id = $1
-              AND s.started_at >= date_trunc('month', NOW())
+              AND COALESCE(s.ended_at, NOW()) > date_trunc('month', NOW())
             "#,
         )
         .bind(org_id)
@@ -159,12 +167,18 @@ async fn ensure_usage_quota(
     } else {
         sqlx::query_scalar(
             r#"
-            SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (CASE WHEN s.status = 'pending' THEN s.started_at ELSE COALESCE(s.ended_at, NOW()) END - s.started_at)))::BIGINT, 0)
+            SELECT COALESCE(SUM(
+                GREATEST(0, EXTRACT(EPOCH FROM (
+                    CASE WHEN s.status = 'pending' THEN GREATEST(s.started_at, date_trunc('month', NOW()))
+                         ELSE COALESCE(s.ended_at, NOW()) END
+                    - GREATEST(s.started_at, date_trunc('month', NOW()))
+                )))
+            )::BIGINT, 0)
             FROM sessions s
             JOIN machines m ON m.id = s.machine_id
             WHERE m.user_id = $1
               AND m.organization_id IS NULL
-              AND s.started_at >= date_trunc('month', NOW())
+              AND COALESCE(s.ended_at, NOW()) > date_trunc('month', NOW())
             "#,
         )
         .bind(machine.user_id.unwrap_or(user_id))

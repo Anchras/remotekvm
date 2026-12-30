@@ -160,6 +160,13 @@ async fn run_standalone(args: Args) -> Result<()> {
                         tracing::warn!("another agent took over this machine; exiting");
                         return Ok(());
                     }
+                    Some(Ended::Revoked) => {
+                        tracing::error!(
+                            "agent token revoked or machine deleted; terminating active sessions"
+                        );
+                        drop(stop_sessions);
+                        return Ok(());
+                    }
                     None => {
                         server.close().await;
                         return Ok(());
@@ -219,6 +226,7 @@ async fn stop_signal() {
 enum Ended {
     Lost,
     Replaced,
+    Revoked,
 }
 
 /// Handle server events until the connection ends. Sessions run directly
@@ -233,6 +241,7 @@ async fn serve(
         let request = match event {
             server_client::ServerEvent::Connect(request) => request,
             server_client::ServerEvent::Replaced => return Ended::Replaced,
+            server_client::ServerEvent::Revoked => return Ended::Revoked,
         };
         tracing::info!(session_id = %request.session_id, "connection request received");
         let server = Arc::clone(server);

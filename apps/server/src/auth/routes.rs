@@ -291,22 +291,72 @@ async fn upsert_organization(
     db: &Database,
     membership: &WorkOsOrganizationMembership,
 ) -> Result<(), ApiError> {
-    sqlx::query(
+    let base_slug = slugify(&membership.organization.name);
+    let suffix: String = membership
+        .organization
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .rev()
+        .take(8)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>()
+        .to_lowercase();
+    let disambiguated_slug = if suffix.is_empty() {
+        base_slug.clone()
+    } else {
+        format!("{base_slug}-{suffix}")
+    };
+
+    let insert = sqlx::query(
         r#"
         INSERT INTO organizations (workos_org_id, name, slug)
         VALUES ($1, $2, $3)
         ON CONFLICT (workos_org_id) DO UPDATE SET
-            name = EXCLUDED.name,
-            slug = EXCLUDED.slug
+            name = EXCLUDED.name
         "#,
     )
     .bind(&membership.organization.id)
     .bind(&membership.organization.name)
-    .bind(slugify(&membership.organization.name))
+    .bind(&base_slug)
     .execute(db.pool())
-    .await?;
+    .await;
+
+    if let Err(err) = insert {
+        let is_unique_violation = matches!(
+            &err,
+            sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505")
+        );
+        if is_unique_violation && disambiguated_slug != base_slug {
+            sqlx::query(
+                r#"
+                INSERT INTO organizations (workos_org_id, name, slug)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (workos_org_id) DO UPDATE SET
+                    name = EXCLUDED.name
+                "#,
+            )
+            .bind(&membership.organization.id)
+            .bind(&membership.organization.name)
+            .bind(&disambiguated_slug)
+            .execute(db.pool())
+            .await?;
+        } else {
+            return Err(err.into());
+        }
+    }
 
     Ok(())
+}
+
+fn normalize_workos_role(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("owner") => "owner",
+        Some("admin") => "admin",
+        _ => "member",
+    }
 }
 
 async fn upsert_membership(
@@ -314,11 +364,7 @@ async fn upsert_membership(
     user_id: &uuid::Uuid,
     membership: &WorkOsOrganizationMembership,
 ) -> Result<(), ApiError> {
-    let role = membership
-        .role
-        .as_ref()
-        .map(|r| r.slug.as_str())
-        .unwrap_or("member");
+    let role = normalize_workos_role(membership.role.as_ref().map(|r| r.slug.as_str()));
 
     sqlx::query(
         r#"
@@ -488,5 +534,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn workos_roles_are_normalized_to_db_constraint_values() {
+        assert_eq!(normalize_workos_role(Some("owner")), "owner");
+        assert_eq!(normalize_workos_role(Some("admin")), "admin");
+        assert_eq!(normalize_workos_role(Some("member")), "member");
+        assert_eq!(
+            normalize_workos_role(Some("custom-enterprise-role")),
+            "member"
+        );
+        assert_eq!(normalize_workos_role(None), "member");
     }
 }

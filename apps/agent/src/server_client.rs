@@ -16,6 +16,8 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(20);
 const MISSED_PINGS: u32 = 3;
 /// Close code the server sends when it drops this connection for a newer one.
 const CLOSE_REPLACED: u16 = 4001;
+/// Close code the server sends when the machine token was rotated or deleted.
+const CLOSE_REVOKED: u16 = 4002;
 
 /// What the server wants from this agent.
 #[derive(Debug)]
@@ -24,6 +26,9 @@ pub enum ServerEvent {
     /// Another connection took over this machine. Reconnecting would only take
     /// it back, and the two agents would keep displacing each other.
     Replaced,
+    /// The registration token was rotated or the machine deleted; terminate
+    /// all active WebRTC sessions immediately.
+    Revoked,
 }
 
 /// Whether a connection attempt failed because the server refused the token.
@@ -141,6 +146,10 @@ impl ServerClient {
                     }
                     Ok(Message::Close(Some(frame))) if u16::from(frame.code) == CLOSE_REPLACED => {
                         let _ = req_tx.send(ServerEvent::Replaced);
+                        break;
+                    }
+                    Ok(Message::Close(Some(frame))) if u16::from(frame.code) == CLOSE_REVOKED => {
+                        let _ = req_tx.send(ServerEvent::Revoked);
                         break;
                     }
                     Ok(Message::Close(_)) | Err(_) => {

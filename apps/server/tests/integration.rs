@@ -2312,6 +2312,9 @@ async fn stripe_webhook_verifies_signature_and_persists_customer(pool: PgPool) {
     let body = json!({
         "type": "checkout.session.completed",
         "data": { "object": {
+            "mode": "subscription",
+            "status": "complete",
+            "payment_status": "paid",
             "client_reference_id": user.to_string(),
             "customer": "cus_test_abc",
             "subscription": "sub_test_abc"
@@ -2411,6 +2414,9 @@ async fn stripe_webhook_rechecks_org_admin_before_team_upgrade(pool: PgPool) {
     let forged_org_body = json!({
         "type": "checkout.session.completed",
         "data": { "object": {
+            "mode": "subscription",
+            "status": "complete",
+            "payment_status": "paid",
             "client_reference_id": member.to_string(),
             "customer": "cus_member",
             "subscription": "sub_member",
@@ -2438,6 +2444,9 @@ async fn stripe_webhook_rechecks_org_admin_before_team_upgrade(pool: PgPool) {
     let admin_body = json!({
         "type": "checkout.session.completed",
         "data": { "object": {
+            "mode": "subscription",
+            "status": "complete",
+            "payment_status": "paid",
             "client_reference_id": admin.to_string(),
             "customer": "cus_admin",
             "subscription": "sub_admin",

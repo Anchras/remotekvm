@@ -60,12 +60,20 @@ fn is_private(ip: IpAddr) -> bool {
     }
 }
 
+const MAX_RATE_LIMIT_BUCKETS: usize = 16_384;
+
 /// Small fixed-window limiter for public auth entry points.
 #[derive(Clone)]
 pub struct RateLimiter {
-    inner: Arc<Mutex<HashMap<String, Bucket>>>,
+    inner: Arc<Mutex<RateLimiterState>>,
     max_requests: u32,
     window: Duration,
+    max_buckets: usize,
+}
+
+struct RateLimiterState {
+    buckets: HashMap<String, Bucket>,
+    last_prune: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -76,10 +84,18 @@ struct Bucket {
 
 impl RateLimiter {
     pub fn new(max_requests: u32, window: Duration) -> Self {
+        Self::with_capacity(max_requests, window, MAX_RATE_LIMIT_BUCKETS)
+    }
+
+    pub fn with_capacity(max_requests: u32, window: Duration, max_buckets: usize) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            inner: Arc::new(Mutex::new(RateLimiterState {
+                buckets: HashMap::new(),
+                last_prune: Instant::now(),
+            })),
             max_requests,
             window,
+            max_buckets: max_buckets.max(1),
         }
     }
 
@@ -89,10 +105,26 @@ impl RateLimiter {
 
     pub fn check(&self, key: &str) -> bool {
         let now = Instant::now();
-        let mut buckets = self.inner.lock().expect("rate limiter mutex poisoned");
-        buckets.retain(|_, bucket| bucket.reset_at > now);
+        let mut state = self.inner.lock().expect("rate limiter mutex poisoned");
+        if now.duration_since(state.last_prune) >= self.window
+            || state.buckets.len() >= self.max_buckets
+        {
+            state.buckets.retain(|_, bucket| bucket.reset_at > now);
+            state.last_prune = now;
+        }
 
-        let bucket = buckets.entry(key.to_string()).or_insert(Bucket {
+        if !state.buckets.contains_key(key) && state.buckets.len() >= self.max_buckets {
+            if let Some(oldest) = state
+                .buckets
+                .iter()
+                .min_by_key(|(_, b)| b.reset_at)
+                .map(|(k, _)| k.clone())
+            {
+                state.buckets.remove(&oldest);
+            }
+        }
+
+        let bucket = state.buckets.entry(key.to_string()).or_insert(Bucket {
             count: 0,
             reset_at: now + self.window,
         });
@@ -175,5 +207,15 @@ mod tests {
         assert_eq!(network("::1", &a), "2001:db8:1:2::");
         assert_eq!(network("::1", &a), network("::1", &b));
         assert_ne!(network("::1", &a), network("::1", &other));
+    }
+
+    #[test]
+    fn rate_limiter_caps_bucket_table_size() {
+        let limiter = RateLimiter::with_capacity(2, Duration::from_secs(60), 4);
+        for i in 0..20 {
+            assert!(limiter.check(&format!("client-{i}")));
+        }
+        let state = limiter.inner.lock().unwrap();
+        assert!(state.buckets.len() <= 4);
     }
 }
