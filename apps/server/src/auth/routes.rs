@@ -159,21 +159,26 @@ pub struct CallbackQuery {
 ///
 /// We accept only literal loopback IPs — not `localhost`, which is resolved by
 /// the user's OS resolver and could be shadowed by adversarial DNS, defeating
-/// the open-redirect guard.
+/// the open-redirect guard. Parsed via `reqwest::Url` so userinfo tricks like
+/// `http://127.0.0.1:80@evil.com/steal`, backslashes, fragments, control chars,
+/// and out-of-range ports are strictly rejected.
 fn is_loopback_redirect(uri: &str) -> bool {
-    let rest = match uri.strip_prefix("http://") {
-        Some(r) => r,
-        None => return false,
+    if uri.is_empty()
+        || uri.len() > 2048
+        || uri.contains('\\')
+        || uri.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(uri) else {
+        return false;
     };
-    // Authority is everything up to the first '/', '?', or '#'. Any userinfo
-    // (`user@host`) makes the authority not match a bare loopback literal, so
-    // such tricks are rejected rather than parsed.
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(authority);
-    matches!(host, "127.0.0.1" | "[::1]")
+    url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none_or(|p| p > 0)
+        && url.fragment().is_none()
 }
 
 /// Claims for the short-lived signed OAuth `state` token.
@@ -372,4 +377,117 @@ fn slugify(name: &str) -> String {
 #[derive(sqlx::FromRow)]
 struct UserRow {
     id: uuid::Uuid,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_redirect_rejects_userinfo_backslash_port_and_fragment_bypasses() {
+        for ok in [
+            "http://127.0.0.1:9999/callback",
+            "http://127.0.0.1/callback",
+            "http://[::1]:9999/callback",
+            "http://[::1]/callback",
+            "http://127.0.0.1:54321/cb?foo=bar",
+        ] {
+            assert!(is_loopback_redirect(ok), "expected valid loopback: {ok}");
+        }
+
+        for bad in [
+            "http://127.0.0.1:80@evil.com/steal",
+            "http://127.0.0.1:@evil.com/steal",
+            "http://[::1]:80@evil.com/steal",
+            "http://user:pass@127.0.0.1:9999/callback",
+            "http://127.0.0.1:\\evil.com",
+            "http://127.0.0.1\\@evil.com/callback",
+            "http://127.0.0.1:0/callback",
+            "http://127.0.0.1:99999/callback",
+            "http://127.0.0.1:notaport/callback",
+            "http://127.0.0.1:9999/callback#frag",
+            "http://127.0.0.1:9999/callback\r\nLocation: https://evil.com",
+            "http://127.0.0.1:9999/callback\t",
+            "https://127.0.0.1:9999/callback",
+            "http://localhost:9999/callback",
+            "http://127.0.0.2:9999/callback",
+            "http://[::ffff:127.0.0.1]:9999/callback",
+            "http://0.0.0.0:9999/callback",
+            "javascript:alert(1)",
+            "//127.0.0.1:9999/callback",
+            "",
+        ] {
+            assert!(!is_loopback_redirect(bad), "expected rejection: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn fuzz_loopback_redirect_validator_2000_adversarial_inputs() {
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let parts = [
+            "http://",
+            "https://",
+            "//",
+            "127.0.0.1",
+            "[::1]",
+            "localhost",
+            "evil.com",
+            ":80",
+            ":0",
+            ":99999",
+            ":",
+            "@",
+            "\\",
+            "/",
+            "?",
+            "#",
+            "%40",
+            "%2f",
+            "\r\n",
+            "\t",
+            " ",
+            "callback",
+            "user:pass@",
+        ];
+
+        for _ in 0..2000 {
+            let count = 1 + (next() as usize % 7);
+            let mut candidate = String::new();
+            for _ in 0..count {
+                candidate.push_str(parts[next() as usize % parts.len()]);
+            }
+            if is_loopback_redirect(&candidate) {
+                let parsed = reqwest::Url::parse(&candidate)
+                    .expect("accepted redirect must parse via WHATWG Url");
+                assert_eq!(parsed.scheme(), "http", "bad scheme for {candidate:?}");
+                assert!(
+                    matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]")),
+                    "cross-host open redirect bypass for {candidate:?} -> {:?}",
+                    parsed.host_str()
+                );
+                assert!(parsed.username().is_empty(), "userinfo in {candidate:?}");
+                assert!(parsed.password().is_none(), "password in {candidate:?}");
+                assert!(parsed.fragment().is_none(), "fragment in {candidate:?}");
+                assert!(
+                    !candidate.contains('\\')
+                        && !candidate.bytes().any(|b| b <= 0x20 || b == 0x7f),
+                    "unsafe raw char in {candidate:?}"
+                );
+                let sep = if candidate.contains('?') { '&' } else { '?' };
+                let final_loc = format!("{candidate}{sep}token=jwt.payload.sig");
+                let final_url = reqwest::Url::parse(&final_loc)
+                    .expect("final redirect location must parse");
+                assert!(
+                    matches!(final_url.host_str(), Some("127.0.0.1" | "[::1]")),
+                    "token exfiltration redirect for {candidate:?} -> {final_loc:?}"
+                );
+            }
+        }
+    }
 }

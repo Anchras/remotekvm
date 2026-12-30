@@ -21,6 +21,8 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 const WS_CHANNEL_SIZE: usize = 64;
+/// Maximum WebSocket text frame/message size accepted on signaling sockets (256 KiB).
+const MAX_WS_MESSAGE_BYTES: usize = 256 * 1024;
 /// How long a relayed message may wait for room in the peer's queue.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one WebSocket write may take before the connection is given up.
@@ -655,7 +657,10 @@ pub async fn agent_ws_handler(
         .await
         .ok_or(ApiError::Unauthorized)?;
 
-    Ok(ws.on_upgrade(move |socket| handle_agent_socket(socket, state, machine_id, token_hash)))
+    Ok(ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_agent_socket(socket, state, machine_id, token_hash)))
 }
 
 async fn handle_agent_socket(
@@ -895,13 +900,23 @@ async fn validate_agent_token(token_hash: &str, state: &AppState) -> Option<uuid
     }
 }
 
+fn parse_signaling_frame(text: &str) -> anyhow::Result<SignalingMessage> {
+    if text.len() > MAX_WS_MESSAGE_BYTES {
+        anyhow::bail!(
+            "signaling frame exceeds {MAX_WS_MESSAGE_BYTES} byte limit ({} bytes)",
+            text.len()
+        );
+    }
+    Ok(serde_json::from_str(text)?)
+}
+
 async fn handle_agent_message(
     text: &str,
     machine_id: &str,
     conn_id: u64,
     state: &AppState,
 ) -> anyhow::Result<()> {
-    let msg: SignalingMessage = serde_json::from_str(text)?;
+    let msg = parse_signaling_frame(text)?;
 
     match msg {
         SignalingMessage::SignalingAnswer { session_id, answer } => {
@@ -984,7 +999,10 @@ pub async fn client_ws_handler(
     let claims = validate_token(&query.token, &state.config.jwt_secret)
         .map_err(|_| ApiError::Unauthorized)?;
 
-    Ok(ws.on_upgrade(move |socket| handle_client_socket(socket, state, claims.sub)))
+    Ok(ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_client_socket(socket, state, claims.sub)))
 }
 
 async fn handle_client_socket(mut socket: WebSocket, state: Arc<AppState>, user_id: String) {
@@ -1073,7 +1091,7 @@ async fn handle_client_message(
     client_tx: &tokio::sync::mpsc::Sender<SignalingMessage>,
     owned_sessions: &mut Vec<String>,
 ) -> anyhow::Result<()> {
-    let msg: SignalingMessage = serde_json::from_str(text)?;
+    let msg = parse_signaling_frame(text)?;
 
     match msg {
         SignalingMessage::ConnectRequest {
@@ -1349,5 +1367,84 @@ mod tests {
         .await
         .expect("another machine must be able to register meanwhile");
         waiting.abort();
+    }
+
+    #[test]
+    fn fuzz_websocket_signaling_frame_parser_1500_adversarial_inputs() {
+        // Oversized frame must be rejected cleanly before deserializing.
+        let huge = format!(
+            r#"{{"type":"ice_candidate","session_id":"s","candidate":"{}"}}"#,
+            "A".repeat(MAX_WS_MESSAGE_BYTES + 16)
+        );
+        assert!(parse_signaling_frame(&huge).is_err());
+
+        // Deeply nested JSON must not overflow stack or panic.
+        let nested = "[".repeat(2000) + &"]".repeat(2000);
+        assert!(parse_signaling_frame(&nested).is_err());
+
+        let valid_seeds = [
+            r#"{"type":"heartbeat"}"#,
+            r#"{"type":"hello","machine_id":"m1","version":"0.0.1"}"#,
+            r#"{"type":"connect_request","session_id":"s1","client_id":"c1","offer":"v=0"}"#,
+            r#"{"type":"connect_response","session_id":"s1","status":"accepted","answer":"v=0"}"#,
+            r#"{"type":"signaling_offer","session_id":"s1","offer":"v=0"}"#,
+            r#"{"type":"signaling_answer","session_id":"s1","answer":"v=0"}"#,
+            r#"{"type":"ice_candidate","session_id":"s1","candidate":"cand"}"#,
+            r#"{"type":"machine_status","online":true,"tailscale_ip":null}"#,
+        ];
+        for seed in valid_seeds {
+            assert!(
+                parse_signaling_frame(seed).is_ok(),
+                "valid seed failed: {seed}"
+            );
+        }
+
+        // Deterministic PRNG mutations across 1,500 frames.
+        let mut state: u64 = 0x51a7_9900_beef_f00d;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..1500usize {
+            let candidate = match i % 4 {
+                0 => {
+                    // Mutate a valid seed JSON string.
+                    let mut b = valid_seeds[i % valid_seeds.len()].as_bytes().to_vec();
+                    let flips = 1 + (next() as usize % 6);
+                    for _ in 0..flips {
+                        let idx = next() as usize % b.len();
+                        b[idx] = (next() & 0x7f) as u8;
+                    }
+                    String::from_utf8_lossy(&b).into_owned()
+                }
+                1 => {
+                    // Truncate a valid seed at a random boundary.
+                    let s = valid_seeds[i % valid_seeds.len()];
+                    let cut = next() as usize % (s.len() + 1);
+                    s[..cut].to_string()
+                }
+                2 => {
+                    // Duplicate / conflicting keys & unknown variants.
+                    format!(
+                        r#"{{"type":"unknown_{i}","type":"heartbeat","session_id":{},"extra":[1,null,true]}}"#,
+                        next()
+                    )
+                }
+                _ => {
+                    // Arbitrary ASCII/UTF-8 noise.
+                    let len = next() as usize % 128;
+                    (0..len)
+                        .map(|_| char::from((next() % 95 + 32) as u8))
+                        .collect()
+                }
+            };
+            if let Ok(msg) = parse_signaling_frame(&candidate) {
+                // Any accepted SignalingMessage must re-serialize cleanly.
+                let re = serde_json::to_string(&msg).expect("re-serialize SignalingMessage");
+                assert!(!re.is_empty());
+            }
+        }
     }
 }

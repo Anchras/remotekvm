@@ -109,16 +109,28 @@ impl H264Content {
                 let mut rest = rest;
                 while let [high, low, unit @ ..] = rest {
                     let length = u16::from_be_bytes([*high, *low]) as usize;
-                    if let Some(first) = unit.first().filter(|_| length > 0) {
+                    if length == 0 {
+                        rest = unit;
+                        continue;
+                    }
+                    let Some(nalu) = unit.get(..length) else {
+                        // Truncated STAP-A NAL unit: stop parsing rather than
+                        // misclassifying partial/corrupted bytes as SPS/IDR.
+                        break;
+                    };
+                    if let Some(first) = nalu.first() {
                         add(*first);
                     }
-                    rest = unit.get(length..).unwrap_or_default();
+                    rest = &unit[length..];
                 }
             }
-            // FU-A: one piece of a unit, with the unit's type in the second byte.
-            [header, fragment, ..] if header & 0x1f == 28 => add(*fragment),
-            [header, ..] => add(*header),
-            [] => {}
+            // FU-A: one piece of a unit, with the unit's type in the second byte
+            // and at least one payload byte; S=1 and E=1 simultaneously is invalid (RFC 6184 §5.8).
+            [header, fragment, _, ..] if header & 0x1f == 28 && (fragment & 0xc0) != 0xc0 => {
+                add(*fragment)
+            }
+            [header, ..] if (header & 0x1f) != 28 => add(*header),
+            _ => {}
         }
         content
     }
@@ -242,7 +254,8 @@ mod tests {
         assert_eq!(content(&[0x65, 1]), (false, true));
         assert_eq!(content(IDR_START), (false, true));
         assert_eq!(content(DELTA), (false, false));
-        // Truncated input must not panic.
+        // Truncated input must not panic, and truncated STAP-A units must not
+        // falsely trigger SPS/IDR classification.
         for payload in [
             &[][..],
             &[24],
@@ -250,8 +263,86 @@ mod tests {
             &[24, 0, 9],
             &[24, 0, 9, 0x67],
             &[28],
+            &[28, 0x85],       // header-only FU-A with no payload bytes
+            &[28, 0xc5, 0x01], // invalid FU-A with both S and E set
         ] {
-            content(payload);
+            assert_eq!(content(payload), (false, false), "payload={payload:?}");
+        }
+    }
+
+    #[test]
+    fn fuzz_rtp_stap_a_and_fu_a_2000_adversarial_packets() {
+        let mut state: u64 = 0xcafe_babe_1337_beef;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let mut req = KeyframeRequester::new();
+        let start = Instant::now();
+        for i in 0..2000u32 {
+            let payload: Vec<u8> = match i % 5 {
+                0 => {
+                    // Mutated STAP-A with arbitrary 16-bit unit lengths (0, huge, exact, truncated).
+                    let mut v = vec![(next() as u8 & 0xe0) | 24];
+                    let units = 1 + (next() as usize % 6);
+                    for _ in 0..units {
+                        let declared = match next() % 4 {
+                            0 => 0u16,
+                            1 => u16::MAX,
+                            2 => (next() as u16) % 32,
+                            _ => 2,
+                        };
+                        v.extend_from_slice(&declared.to_be_bytes());
+                        let actual = (next() as usize) % 16;
+                        for _ in 0..actual {
+                            v.push((next() & 0xff) as u8);
+                        }
+                    }
+                    v
+                }
+                1 => {
+                    // Mutated FU-A with arbitrary S/E/R flags and lengths (1..32).
+                    let len = 1 + (next() as usize % 32);
+                    let mut v = Vec::with_capacity(len);
+                    v.push((next() as u8 & 0xe0) | 28);
+                    for _ in 1..len {
+                        v.push((next() & 0xff) as u8);
+                    }
+                    v
+                }
+                2 => {
+                    // Single NAL unit (types 0..31).
+                    let len = 1 + (next() as usize % 16);
+                    (0..len).map(|_| (next() & 0xff) as u8).collect()
+                }
+                3 => {
+                    // Truncated STAP-A claiming SPS/IDR beyond buffer end.
+                    let nal = if i % 2 == 0 { 0x67 } else { 0x65 };
+                    vec![24, 0x00, 0x20, nal, 0x01, 0x02]
+                }
+                _ => {
+                    let len = (next() as usize) % 64;
+                    (0..len).map(|_| (next() & 0xff) as u8).collect()
+                }
+            };
+
+            let c = H264Content::of(&payload);
+            if i % 5 == 3 {
+                assert_eq!(
+                    c,
+                    H264Content::default(),
+                    "truncated STAP-A falsely marked SPS/IDR"
+                );
+            }
+            let seq = (next() & 0xffff) as u16;
+            let ts = (next() & 0xffff_ffff) as u32;
+            let marker = (next() & 1) == 1;
+            let now = start + Duration::from_millis(u64::from(i));
+            let _ = req.on_packet(seq, ts, marker, &payload, now);
+            let _ = req.request_at();
         }
     }
 }
