@@ -305,12 +305,12 @@ async fn upsert_organization(
         .collect::<String>()
         .to_lowercase();
     let disambiguated_slug = if suffix.is_empty() {
-        base_slug
+        base_slug.clone()
     } else {
         format!("{base_slug}-{suffix}")
     };
 
-    sqlx::query(
+    let insert = sqlx::query(
         r#"
         INSERT INTO organizations (workos_org_id, name, slug)
         VALUES ($1, $2, $3)
@@ -320,9 +320,33 @@ async fn upsert_organization(
     )
     .bind(&membership.organization.id)
     .bind(&membership.organization.name)
-    .bind(&disambiguated_slug)
+    .bind(&base_slug)
     .execute(db.pool())
-    .await?;
+    .await;
+
+    if let Err(err) = insert {
+        let is_unique_violation = matches!(
+            &err,
+            sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505")
+        );
+        if is_unique_violation && disambiguated_slug != base_slug {
+            sqlx::query(
+                r#"
+                INSERT INTO organizations (workos_org_id, name, slug)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (workos_org_id) DO UPDATE SET
+                    name = EXCLUDED.name
+                "#,
+            )
+            .bind(&membership.organization.id)
+            .bind(&membership.organization.name)
+            .bind(&disambiguated_slug)
+            .execute(db.pool())
+            .await?;
+        } else {
+            return Err(err.into());
+        }
+    }
 
     Ok(())
 }
