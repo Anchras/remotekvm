@@ -287,8 +287,19 @@ pub async fn start(
     ]);
     let mut pending = provider.pending.lock().await;
     pending.retain(|_, entry| entry.created.elapsed() < LOGIN_TTL);
-    if pending.len() >= MAX_PENDING {
-        return Err(ApiError::BadRequest("too many pending logins".into()));
+    // Evict the oldest pending login rather than globally locking out legitimate
+    // users when unauthenticated callers saturate MAX_PENDING.
+    while pending.len() >= MAX_PENDING {
+        let oldest = pending
+            .iter()
+            .min_by_key(|(_, entry)| entry.created)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(key) => {
+                pending.remove(&key);
+            }
+            None => break,
+        }
     }
     let response = provider.redirect(&url, login.browser.secret(), LOGIN_TTL.as_secs());
     pending.insert(state.secret().clone(), login);

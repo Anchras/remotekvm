@@ -33,6 +33,9 @@ const MISSED_PINGS: u32 = 3;
 /// Tells an agent that a newer connection took its place, so that it does not
 /// reconnect and take the place back.
 const CLOSE_REPLACED: u16 = 4001;
+/// Tells an agent that its registration token was rotated or its machine deleted,
+/// so it immediately terminates active WebRTC sessions and does not keep them alive.
+const CLOSE_REVOKED: u16 = 4002;
 const REDIS_KEY_PREFIX: &str = "remotekvm:signaling";
 
 /// A registered agent socket: its forward channel plus a unique connection id
@@ -717,6 +720,14 @@ async fn handle_agent_socket(
             biased;
             _ = listed.stop.notified() => {
                 info!(machine_id = %machine_id, "agent token is no longer current");
+                let _ = send_frame(
+                    &mut socket,
+                    Message::Close(Some(CloseFrame {
+                        code: CLOSE_REVOKED,
+                        reason: "token revoked".into(),
+                    })),
+                )
+                .await;
                 break;
             }
             alive = keepalive.tick() => {
@@ -727,6 +738,14 @@ async fn handle_agent_socket(
                 // Another server instance may have changed the token.
                 if !agent_token_is_current(&state, machine_id, &token_hash).await {
                     info!(machine_id = %machine_id, "agent token is no longer current");
+                    let _ = send_frame(
+                        &mut socket,
+                        Message::Close(Some(CloseFrame {
+                            code: CLOSE_REVOKED,
+                            reason: "token revoked".into(),
+                        })),
+                    )
+                    .await;
                     break;
                 }
                 state.signaling.refresh_agent(&machine_id.to_string(), conn_id).await;
@@ -1002,10 +1021,15 @@ pub async fn client_ws_handler(
     Ok(ws
         .max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_client_socket(socket, state, claims.sub)))
+        .on_upgrade(move |socket| handle_client_socket(socket, state, claims.sub, claims.exp)))
 }
 
-async fn handle_client_socket(mut socket: WebSocket, state: Arc<AppState>, user_id: String) {
+async fn handle_client_socket(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    user_id: String,
+    token_exp: usize,
+) {
     info!(user_id = %user_id, "client websocket connected");
 
     // Create a bounded channel for forwarding messages to this client
@@ -1017,7 +1041,21 @@ async fn handle_client_socket(mut socket: WebSocket, state: Arc<AppState>, user_
 
     // Main loop
     loop {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as usize;
+        if now_secs >= token_exp {
+            info!(user_id = %user_id, "client JWT expired; closing websocket");
+            break;
+        }
+        let until_expiry = Duration::from_secs((token_exp - now_secs) as u64);
+
         tokio::select! {
+            _ = tokio::time::sleep(until_expiry) => {
+                info!(user_id = %user_id, "client JWT expired; closing websocket");
+                break;
+            }
             alive = keepalive.tick() => {
                 if !alive {
                     warn!(user_id = %user_id, "client stopped answering pings");
@@ -1097,20 +1135,20 @@ async fn handle_client_message(
         SignalingMessage::ConnectRequest {
             session_id, offer, ..
         } => {
-            // Verify session ownership before relaying
+            // Verify session ownership and reject ended-session replay before relaying.
+            // Leave status as 'pending' until the agent sends SignalingAnswer so an
+            // unanswered session still records zero duration on disconnect.
+            let parsed_id = uuid::Uuid::parse_str(&session_id)?;
+            let parsed_user = uuid::Uuid::parse_str(user_id)?;
             let session = sqlx::query_as::<_, SessionOwnerRow>(
-                "SELECT user_id, machine_id FROM sessions WHERE id = $1",
+                "SELECT user_id, machine_id FROM sessions WHERE id = $1 AND user_id = $2 AND status <> 'ended'",
             )
-            .bind(uuid::Uuid::parse_str(&session_id)?)
+            .bind(parsed_id)
+            .bind(parsed_user)
             .fetch_optional(state.db.pool())
             .await?;
 
             if let Some(session) = session {
-                if session.user_id.to_string() != user_id {
-                    warn!(session_id = %session_id, "session ownership mismatch");
-                    return Ok(());
-                }
-
                 // Register client for this session
                 state
                     .signaling
@@ -1121,7 +1159,9 @@ async fn handle_client_message(
                         client_tx.clone(),
                     )
                     .await;
-                owned_sessions.push(session_id.clone());
+                if !owned_sessions.contains(&session_id) {
+                    owned_sessions.push(session_id.clone());
+                }
                 record_session_usage(state, &session_id, 0, text.len() as i64).await?;
 
                 // Forward to agent
@@ -1136,23 +1176,39 @@ async fn handle_client_message(
                         },
                     )
                     .await;
+            } else {
+                warn!(
+                    session_id = %session_id,
+                    "rejected ConnectRequest for missing, non-owned, or ended session"
+                );
             }
         }
         SignalingMessage::SignalingOffer { session_id, offer } => {
-            // Verify session ownership
+            // Verify session ownership, reject ended-session replay, and track in
+            // owned_sessions so client disconnect marks the session ended.
+            let parsed_id = uuid::Uuid::parse_str(&session_id)?;
+            let parsed_user = uuid::Uuid::parse_str(user_id)?;
             let session = sqlx::query_as::<_, SessionOwnerRow>(
-                "SELECT user_id, machine_id FROM sessions WHERE id = $1",
+                "SELECT user_id, machine_id FROM sessions WHERE id = $1 AND user_id = $2 AND status <> 'ended'",
             )
-            .bind(uuid::Uuid::parse_str(&session_id)?)
+            .bind(parsed_id)
+            .bind(parsed_user)
             .fetch_optional(state.db.pool())
             .await?;
 
             if let Some(session) = session {
-                if session.user_id.to_string() != user_id {
-                    warn!(session_id = %session_id, "session ownership mismatch");
-                    return Ok(());
+                state
+                    .signaling
+                    .register_client_session(
+                        &session_id,
+                        &session.machine_id.to_string(),
+                        user_id,
+                        client_tx.clone(),
+                    )
+                    .await;
+                if !owned_sessions.contains(&session_id) {
+                    owned_sessions.push(session_id.clone());
                 }
-
                 record_session_usage(state, &session_id, 0, text.len() as i64).await?;
 
                 // Forward offer to agent
@@ -1163,6 +1219,11 @@ async fn handle_client_message(
                         SignalingMessage::SignalingOffer { session_id, offer },
                     )
                     .await;
+            } else {
+                warn!(
+                    session_id = %session_id,
+                    "rejected SignalingOffer for missing, non-owned, or ended session"
+                );
             }
         }
         SignalingMessage::IceCandidate {

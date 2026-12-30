@@ -103,14 +103,20 @@ pub async fn usage(
     let personal = sqlx::query_as::<_, UsageRow>(
         r#"
         SELECT
-            COALESCE(SUM(EXTRACT(EPOCH FROM (CASE WHEN s.status = 'pending' THEN s.started_at ELSE COALESCE(s.ended_at, NOW()) END - s.started_at)))::BIGINT, 0) AS connection_seconds,
+            COALESCE(SUM(
+                GREATEST(0, EXTRACT(EPOCH FROM (
+                    CASE WHEN s.status = 'pending' THEN GREATEST(s.started_at, date_trunc('month', NOW()))
+                         ELSE COALESCE(s.ended_at, NOW()) END
+                    - GREATEST(s.started_at, date_trunc('month', NOW()))
+                )))
+            )::BIGINT, 0) AS connection_seconds,
             COALESCE(SUM(s.bytes_sent), 0)::BIGINT AS bytes_sent,
             COALESCE(SUM(s.bytes_received), 0)::BIGINT AS bytes_received
         FROM sessions s
         JOIN machines m ON m.id = s.machine_id
         WHERE m.user_id = $1
           AND m.organization_id IS NULL
-          AND s.started_at >= date_trunc('month', NOW())
+          AND COALESCE(s.ended_at, NOW()) > date_trunc('month', NOW())
         "#,
     )
     .bind(user_id)
@@ -124,13 +130,19 @@ pub async fn usage(
             o.name AS organization_name,
             o.plan,
             o.seat_count,
-            COALESCE(SUM(EXTRACT(EPOCH FROM (CASE WHEN s.status = 'pending' THEN s.started_at ELSE COALESCE(s.ended_at, NOW()) END - s.started_at)))::BIGINT, 0) AS connection_seconds,
+            COALESCE(SUM(
+                GREATEST(0, EXTRACT(EPOCH FROM (
+                    CASE WHEN s.status = 'pending' THEN GREATEST(s.started_at, date_trunc('month', NOW()))
+                         ELSE COALESCE(s.ended_at, NOW()) END
+                    - GREATEST(s.started_at, date_trunc('month', NOW()))
+                )))
+            )::BIGINT, 0) AS connection_seconds,
             COALESCE(SUM(s.bytes_sent), 0)::BIGINT AS bytes_sent,
             COALESCE(SUM(s.bytes_received), 0)::BIGINT AS bytes_received
         FROM organizations o
         JOIN organization_members om ON om.organization_id = o.id
         LEFT JOIN machines m ON m.organization_id = o.id
-        LEFT JOIN sessions s ON s.machine_id = m.id AND s.started_at >= date_trunc('month', NOW())
+        LEFT JOIN sessions s ON s.machine_id = m.id AND COALESCE(s.ended_at, NOW()) > date_trunc('month', NOW())
         WHERE om.user_id = $1
         GROUP BY o.id, o.name, o.plan, o.seat_count
         ORDER BY o.name ASC
@@ -187,8 +199,19 @@ pub async fn stripe_webhook(
     let object = &event["data"]["object"];
 
     match event_type {
-        // The user completed checkout: persist their Stripe customer id.
-        "checkout.session.completed" => {
+        // The user completed checkout: persist their Stripe customer id and upgrade
+        // only when checkout is a paid, complete subscription.
+        "checkout.session.completed" | "checkout.session.async_payment_succeeded" => {
+            if !checkout_grants_subscription(object) {
+                tracing::warn!(
+                    event_type = %event_type,
+                    mode = ?object["mode"].as_str(),
+                    status = ?object["status"].as_str(),
+                    payment_status = ?object["payment_status"].as_str(),
+                    "ignoring checkout event that is not a paid subscription"
+                );
+                return Ok(Json(serde_json::json!({ "received": true })));
+            }
             let customer = object["customer"].as_str();
             let subscription = object["subscription"].as_str();
             let org_id = object["metadata"]["organization_id"]
@@ -253,14 +276,18 @@ pub async fn stripe_webhook(
             }
         }
         "customer.subscription.deleted" => {
-            if let Some(org_id) = object["metadata"]["organization_id"]
-                .as_str()
-                .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            {
+            let subscription_id = object["id"].as_str();
+            if let (Some(org_id), Some(sub_id)) = (
+                object["metadata"]["organization_id"]
+                    .as_str()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok()),
+                subscription_id,
+            ) {
                 sqlx::query(
-                    "UPDATE organizations SET stripe_subscription_id = NULL, plan = 'free' WHERE id = $1",
+                    "UPDATE organizations SET stripe_subscription_id = NULL, plan = 'free' WHERE id = $1 AND stripe_subscription_id = $2",
                 )
                 .bind(org_id)
+                .bind(sub_id)
                 .execute(state.db.pool())
                 .await?;
             }
@@ -461,9 +488,41 @@ struct OrgUsageRow {
     bytes_received: i64,
 }
 
+fn checkout_grants_subscription(object: &Value) -> bool {
+    object["mode"].as_str() == Some("subscription")
+        && object["status"].as_str() == Some("complete")
+        && object["payment_status"].as_str() == Some("paid")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkout_only_upgrades_paid_complete_subscriptions() {
+        assert!(checkout_grants_subscription(&serde_json::json!({
+            "mode": "subscription",
+            "status": "complete",
+            "payment_status": "paid"
+        })));
+        // Async payment (ACH/SEPA) before settlement must not grant team plan.
+        assert!(!checkout_grants_subscription(&serde_json::json!({
+            "mode": "subscription",
+            "status": "complete",
+            "payment_status": "unpaid"
+        })));
+        // Non-subscription or incomplete checkouts must not grant team plan.
+        assert!(!checkout_grants_subscription(&serde_json::json!({
+            "mode": "payment",
+            "status": "complete",
+            "payment_status": "paid"
+        })));
+        assert!(!checkout_grants_subscription(&serde_json::json!({
+            "mode": "subscription",
+            "status": "open",
+            "payment_status": "paid"
+        })));
+    }
 
     #[test]
     fn signature_verifies_and_rejects_tampering() {

@@ -1273,10 +1273,10 @@ fn nvenc_h264_config(config: &EncoderConfig) -> NvEncConfig {
     encode_config.mv_precision = NV_ENC_MV_PRECISION_QUARTER_PEL;
     encode_config.rc_params.version = nvenc_struct_version(1);
     encode_config.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
-    encode_config.rc_params.average_bit_rate = config.bitrate_kbps * 1_000;
-    encode_config.rc_params.max_bit_rate = config.bitrate_kbps * 1_000;
-    encode_config.rc_params.vbv_buffer_size =
-        (config.bitrate_kbps * 1_000 / config.fps.max(1)).max(1);
+    let bitrate_bps = config.bitrate_kbps.saturating_mul(1_000);
+    encode_config.rc_params.average_bit_rate = bitrate_bps;
+    encode_config.rc_params.max_bit_rate = bitrate_bps;
+    encode_config.rc_params.vbv_buffer_size = (bitrate_bps / config.fps.max(1)).max(1);
     encode_config.rc_params.vbv_initial_delay = encode_config.rc_params.vbv_buffer_size;
     encode_config.rc_params.flags = NV_ENC_RC_PARAMS_ZERO_REORDER_DELAY;
     encode_config.rc_params.multi_pass = NV_ENC_MULTI_PASS_DISABLED;

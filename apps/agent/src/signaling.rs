@@ -87,8 +87,10 @@ pub async fn handle_agent_control(
             if bitrate_kbps == 0 {
                 tracing::warn!("ignoring zero bitrate control message");
             } else {
-                state.set_bitrate_kbps(bitrate_kbps);
+                let clamped = clamp_bitrate_kbps(bitrate_kbps);
+                state.set_bitrate_kbps(clamped);
                 tracing::info!(
+                    requested_kbps = bitrate_kbps,
                     bitrate_kbps = state.bitrate_kbps(),
                     "control channel updated target bitrate"
                 );
@@ -115,9 +117,24 @@ pub async fn handle_agent_control(
     Ok(())
 }
 
+fn clamp_bitrate_kbps(bitrate_kbps: u32) -> u32 {
+    const MIN_BITRATE_KBPS: u32 = 100;
+    const MAX_BITRATE_KBPS: u32 = 100_000;
+    bitrate_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitrate_clamping_prevents_nvenc_bps_overflow() {
+        assert_eq!(clamp_bitrate_kbps(1), 100);
+        assert_eq!(clamp_bitrate_kbps(20_000), 20_000);
+        let max = clamp_bitrate_kbps(u32::MAX);
+        assert_eq!(max, 100_000);
+        assert!(max.checked_mul(1_000).is_some());
+    }
 
     #[test]
     fn control_state_tracks_bitrate_and_keyframes() {
